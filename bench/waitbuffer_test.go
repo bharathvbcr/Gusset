@@ -11,13 +11,10 @@ import (
 	"github.com/bharathvbcr/gusset"
 )
 
-// BenchmarkGussetWaitBuffer measures Submit + WaitBuffer + Free of a small,
-// inline result: one the engine returns within the 4 KiB inline limit, so it
-// is never a Rust take buffer.
-//
-// The diagnostic engine's mode 0 echoes its input, so an n-byte request is an
-// n-byte result. n = 0 is the empty-output path (a Buffer with no memory at
-// all); 4096 is the largest result that still travels inline.
+// BenchmarkGussetWaitBuffer measures Submit + WaitBuffer + Free across the
+// result-size boundaries: 0B (empty), 48B and 80B (inline completion record),
+// 81B..4096B (copied into Go memory, ID() == 0), and 4097B
+// (promoted Rust-owned Buffer, ID() != 0).
 //
 // Each sub-benchmark also reports rustbacked/op, the share of results whose
 // Buffer owns Rust memory (Buffer.ID() != 0). It is what tells two builds
@@ -25,7 +22,7 @@ import (
 // a small result moves it between 0 and 1, and a run that did not move it
 // has not measured the change.
 func BenchmarkGussetWaitBuffer(b *testing.B) {
-	for _, n := range []int{0, 48, 256, 1024, 4096} {
+	for _, n := range []int{0, 48, 80, 81, 256, 1024, 4096, 4097} {
 		b.Run(fmt.Sprintf("%dB", n), func(b *testing.B) {
 			h, err := gusset.Open(gusset.WithPoolSize(4), gusset.WithDiagnosticEngine())
 			if err != nil {
@@ -33,13 +30,8 @@ func BenchmarkGussetWaitBuffer(b *testing.B) {
 			}
 			defer h.Close()
 
-			payload := make([]byte, n)
-			for i := range payload {
-				payload[i] = byte(i)
-			}
-			if n > 0 {
-				payload[0] = 0 // mode 0: echo
-			}
+			in, release := echoInput(b, h, n)
+			defer release()
 
 			ctx := context.Background()
 			var rustBacked int
@@ -48,7 +40,7 @@ func BenchmarkGussetWaitBuffer(b *testing.B) {
 			b.ResetTimer()
 
 			for i := 0; i < b.N; i++ {
-				ticket, err := h.Submit(ctx, payload)
+				ticket, err := h.Submit(ctx, in)
 				if err != nil {
 					b.Fatalf("Submit failed: %v", err)
 				}

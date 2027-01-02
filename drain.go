@@ -205,6 +205,9 @@ func (s *handleState) exitDrain(err error) {
 	for t, ch := range s.pending {
 		if ch != nil { // nil: already delivered, its waiter is collecting
 			s.pending[t] = nil
+			if s.observer != nil {
+				s.pendingCollect++
+			}
 			ch <- callResult{err: waiterErr}
 		}
 	}
@@ -288,7 +291,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		var stats CallStats
 		var shouldObserve bool
 		if s.observer != nil {
-			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
 		}
 		s.mu.Unlock()
 
@@ -327,11 +330,14 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 		// ticket live with no waiter in between, and a second Wait registered
 		// and parked on a completion that had already been handed out.
 		s.pending[ticket] = nil
+		if s.observer != nil {
+			s.pendingCollect++
+		}
 		ch <- res
 		var stats CallStats
 		var shouldObserve bool
 		if s.observer != nil {
-			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
+			stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, true)
 		}
 		s.mu.Unlock()
 		if shouldObserve {
@@ -358,7 +364,7 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 	var stats CallStats
 	var shouldObserve bool
 	if s.observer != nil {
-		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, heldPermit)
+		stats, shouldObserve = s.prepareObservationLocked(ticket, res.err, tel, false)
 	}
 	s.mu.Unlock()
 	if heldPermit {
@@ -373,10 +379,15 @@ func (s *handleState) deliver(ticket uint64, res callResult, takeID uint64, tel 
 // prepareObservationLocked builds CallStats with live handle gauges while mu
 // is held. If submitInput has not yet registered this ticket in callTimings,
 // it stashes the observation in pendingObserve for submitInput to invoke.
-func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, releasingPermit bool) (CallStats, bool) {
+//
+// InFlight is every permit taken, less those of finished calls: the ones a
+// waiter has yet to collect (pendingCollect), the ones whose submitter has yet
+// to register them (pendingObserve), and this ticket's own. waited is true
+// when deliver has already counted this ticket in pendingCollect.
+func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel slotTelemetry, waited bool) (CallStats, bool) {
 	now := time.Now()
-	inFlight := len(s.sem)
-	if releasingPermit && inFlight > 0 {
+	inFlight := len(s.sem) - s.pendingCollect - len(s.pendingObserve)
+	if !waited {
 		inFlight--
 	}
 	stats := CallStats{
@@ -387,6 +398,7 @@ func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel
 		Uncollected:        len(s.completed),
 		Abandoned:          len(s.abandoned),
 		BufBytes:           s.bufBytes.Load(),
+		ResultBufBytes:     s.resultBufBytes.Load(),
 		Poisoned:           s.poisoned.Load(),
 	}
 	if tel.available {
@@ -397,6 +409,7 @@ func (s *handleState) prepareObservationLocked(ticket uint64, callErr error, tel
 	}
 	if timing, ok := s.callTimings[ticket]; ok {
 		delete(s.callTimings, ticket)
+		stats.SpillDuration = timing.spillDur
 		stats.SemWait = timing.semWait
 		if d := now.Sub(timing.start); d > 0 {
 			stats.TotalDuration = d

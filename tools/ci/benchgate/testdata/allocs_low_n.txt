@@ -27,24 +27,34 @@ BenchmarkArea1_ErrorPath/InlineOkEnvelope32B-4     	      90	   1648990 ns/op	  
 BenchmarkGussetCallResult/0B-4                     	     100	   1961271 ns/op	       4 B/op	       0 allocs/op
 BenchmarkGussetCallResult/48B-4                    	     100	   1031765 ns/op	      51 B/op	       1 allocs/op
 BenchmarkGussetCallResult/49B-4                    	     100	   2014342 ns/op	      68 B/op	       1 allocs/op
+BenchmarkGussetCallResult/80B-4         	   34134	      3669 ns/op	      80 B/op	       1 allocs/op
+BenchmarkGussetCallResult/81B-4         	   32701	      3869 ns/op	      96 B/op	       1 allocs/op
 BenchmarkGussetCallResult/256B-4                   	     190	    843039 ns/op	     258 B/op	       1 allocs/op
 BenchmarkGussetCallResult/1024B-4                  	     315	    660753 ns/op	    1025 B/op	       1 allocs/op
 BenchmarkGussetCallResult/4096B-4                  	     253	    768618 ns/op	    4097 B/op	       1 allocs/op
+BenchmarkGussetCallResult/4097B-4       	   10000	     12780 ns/op	    4864 B/op	       1 allocs/op
 BenchmarkGussetSubmitWaitResult/0B-4               	     254	    571734 ns/op	       1 B/op	       0 allocs/op
 BenchmarkGussetSubmitWaitResult/48B-4              	     414	    251570 ns/op	      49 B/op	       1 allocs/op
 BenchmarkGussetSubmitWaitResult/49B-4              	     229	    549839 ns/op	      65 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/80B-4   	   41343	      3057 ns/op	      80 B/op	       1 allocs/op
+BenchmarkGussetSubmitWaitResult/81B-4   	   32946	      3741 ns/op	      96 B/op	       1 allocs/op
 BenchmarkGussetSubmitWaitResult/256B-4             	     188	   1197450 ns/op	     258 B/op	       1 allocs/op
 BenchmarkGussetSubmitWaitResult/1024B-4            	     486	    243943 ns/op	    1024 B/op	       1 allocs/op
 BenchmarkGussetSubmitWaitResult/4096B-4            	     208	    752499 ns/op	    4098 B/op	       1 allocs/op
 BenchmarkGussetSubmitWaitResult/4097B-4            	     100	   1053454 ns/op	    4870 B/op	       1 allocs/op
 BenchmarkGussetWaitBuffer/0B-4                     	     100	   1153506 ns/op	         0 rustbacked/op	     153 B/op	       1 allocs/op
 BenchmarkGussetWaitBuffer/48B-4                    	     100	   1069637 ns/op	         0 rustbacked/op	     288 B/op	       2 allocs/op
+BenchmarkGussetWaitBuffer/80B-4                   	   38044	      3139 ns/op	         0 rustbacked/op	     272 B/op	       2 allocs/op
+BenchmarkGussetWaitBuffer/81B-4                   	   31383	      3575 ns/op	         0 rustbacked/op	     256 B/op	       2 allocs/op
 BenchmarkGussetWaitBuffer/256B-4                   	     100	   1341915 ns/op	         0 rustbacked/op	     409 B/op	       2 allocs/op
 BenchmarkGussetWaitBuffer/1024B-4                  	     100	   1433125 ns/op	         0 rustbacked/op	    1177 B/op	       2 allocs/op
 BenchmarkGussetWaitBuffer/4096B-4                  	     100	   1688490 ns/op	         0 rustbacked/op	    4247 B/op	       2 allocs/op
+BenchmarkGussetWaitBuffer/4097B-4                 	   22371	      6111 ns/op	         1.000 rustbacked/op	     136 B/op	       3 allocs/op
 BenchmarkGussetWaitBufferResultSize/0B-4           	     160	   1269679 ns/op	      98 B/op	       1 allocs/op
 BenchmarkGussetWaitBufferResultSize/48B-4          	     349	    607189 ns/op	     229 B/op	       2 allocs/op
 BenchmarkGussetWaitBufferResultSize/49B-4          	     100	   1121510 ns/op	     161 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/80B-4         	   35919	      5100 ns/op	     272 B/op	       2 allocs/op
+BenchmarkGussetWaitBufferResultSize/81B-4         	   26636	      3811 ns/op	     256 B/op	       2 allocs/op
 BenchmarkGussetWaitBufferResultSize/256B-4         	     181	   1038001 ns/op	     354 B/op	       2 allocs/op
 BenchmarkGussetWaitBufferResultSize/1024B-4        	     100	   1497040 ns/op	    1124 B/op	       2 allocs/op
 BenchmarkGussetWaitBufferResultSize/4096B-4        	     100	   1432951 ns/op	    4193 B/op	       2 allocs/op

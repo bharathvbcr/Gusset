@@ -7,12 +7,23 @@ import (
 	"testing"
 )
 
+const validVersionsEnv = "" +
+	"GO_VERSION=1.27.5\n" +
+	"GO_TOOLCHAIN=go1.27.5\n" +
+	"RUST_RELEASE=1.101.0\n" +
+	"RUST_FLOOR=1.100.0\n" +
+	"RUST_SKEW=1.97\n" +
+	"GOLANG_ALPINE_IMAGE=golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa\n" +
+	"GOLANG_ALPINE_DATE=2026-12-19\n"
+
 const validWorkflow = "env:\n  RUST_NIGHTLY: nightly-2026-12-18\njobs:\n" +
 	"          toolchain: '1.101.0'\n          go-version: '1.27.5'\n" +
-	"          toolchain: '1.100'\n          toolchain: '1.97'\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
+	"          toolchain: '1.100.0'\n          toolchain: '1.97'\n          toolchain: ${{ env.RUST_NIGHTLY }}\n" +
 	"      rust-toolchain: '1.101.0'\n" +
 	"          rustup target add --toolchain 1.97 x86_64-apple-darwin\n" +
-	"          /tmp/rustup-init -y --default-toolchain 1.101.0 --profile minimal\n"
+	"          /tmp/rustup-init -y --default-toolchain 1.101.0 --profile minimal\n" +
+	"          . tools/ci/versions.env\n" +
+	"          docker run --rm \"$GOLANG_ALPINE_IMAGE\" true\n"
 
 // makeFixture writes files (path -> body) under a fresh directory. It is not a
 // git checkout, so goModules walks the tree.
@@ -33,10 +44,15 @@ func makeFixture(t *testing.T, files map[string]string) string {
 
 func baseFixture() map[string]string {
 	return map[string]string{
-		"go.mod":                       "module github.com/bharathvbcr/gusset\n\ngo 1.27.5\n",
-		"bench/seed/esc/go.mod":        "module esc\n\ngo 1.24\n",
-		"bench/r14/host/go.mod":        "module host\n\ngo 1.27.5\n",
-		".github/workflows/matrix.yml": validWorkflow,
+		"tools/ci/versions.env":         validVersionsEnv,
+		"go.mod":                        "module github.com/bharathvbcr/gusset\n\ngo 1.27.5\n",
+		"bench/seed/esc/go.mod":         "module esc\n\ngo 1.24\n",
+		"bench/r14/host/go.mod":         "module host\n\ngo 1.27.5\n",
+		"Cargo.toml":                    "[workspace]\nmembers = [\"crates/gusset\"]\n\n[workspace.package]\nrust-version = \"1.100\"\n",
+		"crates/gusset/Cargo.toml":      "[package]\nname = \"gusset\"\nrust-version.workspace = true\n",
+		"bench/r14/engine_a/Cargo.toml": "[package]\nname = \"engine_a\"\nrust-version = \"1.100\"\n\n[workspace]\n",
+		"bench/r14/engine_b/Cargo.toml": "[package]\nname = \"engine_b\"\nrust-version = \"1.97\"\n\n[workspace]\n",
+		".github/workflows/matrix.yml":  validWorkflow,
 	}
 }
 
@@ -124,6 +140,7 @@ func TestGussetParity_UnlistedToolchainSpellingsAreRefused(t *testing.T) {
 		{"rustup-init from a variable", "          /tmp/rustup-init -y --default-toolchain \"$RUST_CHANNEL\"\n", "Rust toolchain $RUST_CHANNEL,"},
 		{"GOTOOLCHAIN auto", "          GOTOOLCHAIN=auto go build\n", "GOTOOLCHAIN auto, expected local or go1.27.5"},
 		{"unlisted two-part rust", "          toolchain: '1.98'\n", "Rust toolchain 1.98,"},
+		{"two-part rust floor", "          toolchain: '1.100'\n", "Rust toolchain 1.100,"},
 		{"drifted rust-toolchain input", "      rust-toolchain: '1.99.0'\n", "Rust toolchain 1.99.0, expected 1.101.0"},
 		{"floating rust-toolchain input", "      rust-toolchain: stable\n", "Rust toolchain stable, expected 1.101.0"},
 		{"unlisted rustup target add toolchain", "          rustup target add --toolchain 1.98 x86_64-apple-darwin\n", "Rust toolchain 1.98, expected 1.101.0"},
@@ -364,6 +381,156 @@ func TestGussetParity_ReusableWorkflowGoRCVersionInput(t *testing.T) {
 		files[".github/workflows/bad.yml"] = "on: push\njobs:\n  go-rc:\n    env:\n      GO_RC_VERSION: ${{ inputs.go-rc-version }}\n    steps:\n      - with:\n          go-version: ${{ env.GO_RC_VERSION }}\n"
 		if probs := problemsFor(t, files); !strings.Contains(probs, "workflow has no workflow_call trigger") {
 			t.Fatalf("expected non-reusable trigger failure, got:\n%s", probs)
+		}
+	})
+}
+
+func TestGussetParity_CargoManifestParityAndDrift(t *testing.T) {
+	t.Run("missing rust-version fails", func(t *testing.T) {
+		files := baseFixture()
+		files["bench/wasm/rs/Cargo.toml"] = "[package]\nname = \"wasm_spin\"\nedition = \"2024\"\n\n[workspace]\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "bench/wasm/rs/Cargo.toml: missing rust-version") {
+			t.Fatalf("missing rust-version was not caught:\n%s", probs)
+		}
+	})
+
+	t.Run("drifted rust-version against RUST_FLOOR fails", func(t *testing.T) {
+		files := baseFixture()
+		files["bench/r14/engine_a/Cargo.toml"] = "[package]\nname = \"engine_a\"\nrust-version = \"1.99\"\n\n[workspace]\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, `bench/r14/engine_a/Cargo.toml: declares rust-version = "1.99", expected "1.100"`) {
+			t.Fatalf("drifted Cargo.toml rust-version was not caught:\n%s", probs)
+		}
+	})
+
+	t.Run("engine_b exemption is by name and exact RUST_SKEW only", func(t *testing.T) {
+		files := baseFixture()
+		files["bench/r14/engine_a/Cargo.toml"] = "[package]\nname = \"engine_a\"\nrust-version = \"1.97\"\n\n[workspace]\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, `bench/r14/engine_a/Cargo.toml: declares rust-version = "1.97", expected "1.100"`) {
+			t.Fatalf("non-exempt manifest at RUST_SKEW passed:\n%s", probs)
+		}
+
+		files = baseFixture()
+		files["bench/r14/engine_b/Cargo.toml"] = "[package]\nname = \"engine_b\"\nrust-version = \"1.100\"\n\n[workspace]\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, `bench/r14/engine_b/Cargo.toml: declares rust-version = "1.100", but it is exempt only at RUST_SKEW="1.97"`) {
+			t.Fatalf("moving exempt engine_b was not caught:\n%s", probs)
+		}
+	})
+
+	t.Run("missing exempt Cargo.toml fails", func(t *testing.T) {
+		files := baseFixture()
+		delete(files, "bench/r14/engine_b/Cargo.toml")
+		if probs := problemsFor(t, files); !strings.Contains(probs, "bench/r14/engine_b/Cargo.toml: exempt Cargo.toml not found") {
+			t.Fatalf("missing exempt Cargo.toml passed:\n%s", probs)
+		}
+	})
+
+	t.Run("standalone workspace crate using rust-version.workspace fails", func(t *testing.T) {
+		files := baseFixture()
+		files["bench/r14/engine_a/Cargo.toml"] = "[package]\nname = \"engine_a\"\nrust-version.workspace = true\n\n[workspace]\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "standalone/root manifests must declare rust-version") {
+			t.Fatalf("standalone crate with rust-version.workspace passed:\n%s", probs)
+		}
+	})
+}
+
+// Every rust-version a manifest declares is checked, in the section that means
+// it, whatever TOML spelling it uses.
+func TestGussetParity_CargoManifestEveryDeclarationIsChecked(t *testing.T) {
+	const manifest = "bench/r14/engine_a/Cargo.toml"
+	for _, tc := range []struct{ name, body, want string }{
+		{"package drifts behind a correct workspace.package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.100\"\n\n[package]\nname = \"a\"\nrust-version = \"1.90\"\n",
+			`declares rust-version = "1.90"`},
+		{"metadata does not stand in for the package",
+			"[package]\nname = \"a\"\n\n[package.metadata.x]\nrust-version = \"1.100\"\n\n[workspace]\n",
+			"missing rust-version"},
+		{"workspace.package does not stand in for the package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.100\"\n\n[package]\nname = \"a\"\n",
+			"missing rust-version"},
+		{"inheriting from a drifted workspace.package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.90\"\n\n[package]\nname = \"a\"\nrust-version.workspace = true\n",
+			`declares rust-version = "1.90"`},
+		{"root inherits its own workspace.package",
+			"[workspace]\n\n[workspace.package]\nrust-version = \"1.100\"\n\n[package]\nname = \"a\"\nrust-version.workspace = true\n", ""},
+		{"inline table inherits",
+			"[package]\nname = \"a\"\nrust-version = { workspace = true }\n", ""},
+		{"literal string",
+			"[package] # a\nname = \"a\"\nrust-version = '1.100' # floor\n\n[workspace]\n", ""},
+	} {
+		files := baseFixture()
+		files[manifest] = tc.body
+		probs := problemsFor(t, files)
+		if tc.want == "" && probs != "" {
+			t.Errorf("%s: refused:\n%s", tc.name, probs)
+		}
+		if tc.want != "" && !strings.Contains(probs, manifest+": "+tc.want) {
+			t.Errorf("%s: want %q, got:\n%s", tc.name, tc.want, probs)
+		}
+	}
+}
+
+func TestGussetParity_VersionsEnvAndAlpineImageDrift(t *testing.T) {
+	t.Run("bumping GO_VERSION in versions.env flags go.mod, workflow, and alpine image", func(t *testing.T) {
+		files := baseFixture()
+		files["tools/ci/versions.env"] = strings.Replace(validVersionsEnv, "GO_VERSION=1.27.5", "GO_VERSION=1.28.0", 1)
+		files["tools/ci/versions.env"] = strings.Replace(files["tools/ci/versions.env"], "GO_TOOLCHAIN=go1.27.5", "GO_TOOLCHAIN=go1.28.0", 1)
+		probs := problemsFor(t, files)
+		for _, want := range []string{
+			"tools/ci/versions.env: GOLANG_ALPINE_IMAGE=",
+			"go.mod: declares go 1.27.5, expected go 1.28.0",
+			"matrix.yml: go-version 1.27.5, expected 1.28.0",
+		} {
+			if !strings.Contains(probs, want) {
+				t.Errorf("missing %q in:\n%s", want, probs)
+			}
+		}
+	})
+
+	t.Run("bumping RUST_FLOOR in versions.env flags Cargo.toml and workflow", func(t *testing.T) {
+		files := baseFixture()
+		files["tools/ci/versions.env"] = strings.Replace(validVersionsEnv, "RUST_FLOOR=1.100.0", "RUST_FLOOR=1.101.0", 1)
+		probs := problemsFor(t, files)
+		for _, want := range []string{
+			`Cargo.toml: declares rust-version = "1.100", expected "1.101"`,
+			"matrix.yml: Rust toolchain 1.100.0, expected 1.101.0",
+		} {
+			if !strings.Contains(probs, want) {
+				t.Errorf("missing %q in:\n%s", want, probs)
+			}
+		}
+	})
+
+	t.Run("drifted literal alpine image in workflow fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/extra.yml"] = "jobs:\n  musl:\n    steps:\n      - run: docker run --rm golang:1.26-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa true\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "extra.yml: Alpine Go image golang:1.26-alpine@") {
+			t.Fatalf("drifted Alpine Go image was not caught:\n%s", probs)
+		}
+	})
+
+	t.Run("verbatim matching alpine image passes", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/extra.yml"] = "jobs:\n  musl:\n    steps:\n      - run: docker run --rm golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa true\n"
+		if probs := problemsFor(t, files); probs != "" {
+			t.Fatalf("verbatim matching Alpine Go image failed:\n%s", probs)
+		}
+	})
+
+	t.Run("$GOLANG_ALPINE_IMAGE without sourcing versions.env fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/extra.yml"] = "jobs:\n  musl:\n    steps:\n      - run: docker run --rm \"$GOLANG_ALPINE_IMAGE\" true\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "references $GOLANG_ALPINE_IMAGE without sourcing tools/ci/versions.env") {
+			t.Fatalf("unsourced $GOLANG_ALPINE_IMAGE was not caught:\n%s", probs)
+		}
+	})
+
+	// Each step is a new shell: sourcing in one step sets nothing in the next.
+	t.Run("versions.env sourced only by another step fails", func(t *testing.T) {
+		files := baseFixture()
+		files[".github/workflows/extra.yml"] = "jobs:\n  musl:\n    steps:\n      - run: |\n          . tools/ci/versions.env\n" +
+			"      - if: always()\n        run: docker run --rm \"$GOLANG_ALPINE_IMAGE\" true\n"
+		if probs := problemsFor(t, files); !strings.Contains(probs, "references $GOLANG_ALPINE_IMAGE without sourcing tools/ci/versions.env") {
+			t.Fatalf("image variable sourced in another step was not caught:\n%s", probs)
 		}
 	})
 }

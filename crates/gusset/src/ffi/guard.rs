@@ -541,6 +541,51 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     msg
 }
 
+/// Test-only fault point inside [`log_caught_ffi_panic`], armed per thread so
+/// parallel tests cannot consume each other's fault.
+#[cfg(test)]
+mod guard_fault {
+    use super::*;
+
+    /// The threads whose next guard log panics. A list, not a `thread_local!` (R7).
+    static ARMED_LOG_BY: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+
+    pub(super) fn arm_log() {
+        let id = thread::current().id();
+        let mut armed = ARMED_LOG_BY.lock().unwrap_or_else(|e| e.into_inner());
+        if !armed.contains(&id) {
+            armed.push(id);
+        }
+    }
+
+    pub(super) fn trip_log() {
+        let id = thread::current().id();
+        let mut armed = ARMED_LOG_BY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = armed.iter().position(|t| *t == id) {
+            armed.swap_remove(pos);
+            drop(armed);
+            panic!("injected secondary fault during ffi guard panic logging");
+        }
+    }
+}
+
+/// Logs a panic caught in [`guard_ffi_init`] or [`guard_ffi_void`] behind a
+/// secondary `catch_unwind`, clearing the thread's recorded panic location so
+/// secondary panics during payload extraction, formatting, or ring logging
+/// cannot unwind across `extern "C"`.
+fn log_caught_ffi_panic(what: &str, payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || {
+        clear_panic_location();
+        let msg = extract_panic_payload(payload);
+        #[cfg(test)]
+        guard_fault::trip_log();
+        super::log_event(&format!("gusset: {} panicked: {}", what, msg));
+    })) {
+        drop_panic_payload(secondary);
+        clear_panic_location();
+    }
+}
+
 /// Executes an FFI initialization or reset closure behind Gusset's panic firewall (I2, R2).
 ///
 /// Use this inside adopter `extern "C"` entry points that return an `i32` status code
@@ -553,13 +598,11 @@ pub fn extract_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
 ///
 /// On normal completion, the closure's `i32` return value is forwarded unchanged.
 pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
-    let _ = take_panic_location();
+    clear_panic_location();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(code) => code,
         Err(payload) => {
-            let _ = take_panic_location();
-            let msg = extract_panic_payload(payload);
-            super::log_event(&format!("gusset: ffi init panicked: {}", msg));
+            log_caught_ffi_panic("ffi init", payload);
             FFI_PANIC
         }
     }
@@ -575,11 +618,9 @@ pub fn guard_ffi_init<F: FnOnce() -> i32>(f: F) -> i32 {
 /// (preventing a second abort if the payload's `Drop` implementation itself panics)
 /// and recorded to the Gusset diagnostic log ring.
 pub fn guard_ffi_void<F: FnOnce()>(f: F) {
-    let _ = take_panic_location();
+    clear_panic_location();
     if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-        let _ = take_panic_location();
-        let msg = extract_panic_payload(payload);
-        super::log_event(&format!("gusset: ffi void entry point panicked: {}", msg));
+        log_caught_ffi_panic("ffi void entry point", payload);
     }
 }
 
@@ -1224,6 +1265,51 @@ mod tests {
             logs.lines()
                 .any(|l| l.contains("gusset: ffi void entry point panicked: ordinary void panic")),
             "expected void panic diagnostic in log ring, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn guard_ffi_init_and_void_contain_secondary_logging_panics_and_clear_location() {
+        install_panic_hook();
+
+        // Primary panic in guard_ffi_init clears its recorded panic location.
+        let rc = guard_ffi_init(|| -> i32 {
+            panic!("primary init panic");
+        });
+        assert_eq!(rc, FFI_PANIC);
+        assert!(
+            take_panic_location().is_none(),
+            "guard_ffi_init must not leave a stale panic location"
+        );
+
+        // Secondary panic during guard_ffi_init logging is contained and clears location.
+        guard_fault::arm_log();
+        let rc = guard_ffi_init(|| -> i32 {
+            panic!("primary init panic before logging fault");
+        });
+        assert_eq!(rc, FFI_PANIC);
+        assert!(
+            take_panic_location().is_none(),
+            "secondary logging panic in guard_ffi_init must not leave a stale panic location"
+        );
+
+        // Primary panic in guard_ffi_void clears its recorded panic location.
+        guard_ffi_void(|| {
+            panic!("primary void panic");
+        });
+        assert!(
+            take_panic_location().is_none(),
+            "guard_ffi_void must not leave a stale panic location"
+        );
+
+        // Secondary panic during guard_ffi_void logging is contained and clears location.
+        guard_fault::arm_log();
+        guard_ffi_void(|| {
+            panic!("primary void panic before logging fault");
+        });
+        assert!(
+            take_panic_location().is_none(),
+            "secondary logging panic in guard_ffi_void must not leave a stale panic location"
         );
     }
 

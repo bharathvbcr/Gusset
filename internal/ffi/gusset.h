@@ -12,7 +12,8 @@ extern "C" {
 
 /* FFI_PANIC from any call that takes a GussetHandle (a job's panic reported by
  * gusset_take, or one caught in the call itself) poisons that handle: from then
- * on gusset_submit and gusset_buf_alloc return FFI_POISONED.
+ * on gusset_submit, gusset_buf_alloc and gusset_handle_ring return
+ * FFI_POISONED. gusset_handle_close still closes it.
  *
  * FFI_BAD_ARG means the caller's own argument was refused; correct it and call
  * again. These refusals return it, and no others do:
@@ -272,7 +273,10 @@ int32_t gusset_take(GussetHandle* handle, uint64_t ticket, uint64_t* out_buf_id,
  * found is not reported. */
 int32_t gusset_cancel(GussetHandle* handle, uint64_t ticket, FfiStatus* status);
 /* Attaches the completion ring. *out_ring owns the ring memory, which stays
- * valid after gusset_handle_close until gusset_ring_release(*out_ring). */
+ * valid after gusset_handle_close until gusset_ring_release(*out_ring).
+ * FFI_POISONED for a poisoned handle, FFI_ERR for a second attach; a refusal
+ * writes none of the out pointers. A ring attached before the poison stays
+ * readable. */
 int32_t gusset_handle_ring(GussetHandle* handle, const GussetRing** out_ring, const uint8_t** out_shared, const uint8_t** out_slots, uint64_t* out_capacity, FfiStatus* status);
 void gusset_ring_release(const GussetRing* ring);
 /* FFI_OK; how many jobs were cancelled is not reported. */

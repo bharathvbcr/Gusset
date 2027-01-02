@@ -31,7 +31,9 @@ func (b *Buffer) Seal()
 func (b *Buffer) View(fn func([]byte) error) error
 func (b *Buffer) Write(fn func([]byte) error) error
 func (d *LogDrainer) Close() error
+func (d *LogDrainer) CloseContext(ctx context.Context) error
 func (d *LogDrainer) Flush() int
+func (d *LogDrainer) FlushContext(ctx context.Context) (int, error)
 func (h *Handle) Call(ctx context.Context, in []byte) ([]byte, error)
 func (h *Handle) CallBuffer(ctx context.Context, in *Buffer) (*Buffer, error)
 func (h *Handle) CallBytes(ctx context.Context, in []byte) ([]byte, error)
@@ -47,7 +49,7 @@ func AdviseMemoryLimit(total int64) int64
 func AdviseMemoryLimitWithExtra(total int64, extraLiveBytes ...uint64) int64
 func ContextWithOpcode(ctx context.Context, opcode uint32) context.Context
 func DrainLogs(buf []byte) int
-func NewLogDrainer(handler slog.Handler, interval time.Duration) *LogDrainer
+func NewLogDrainer(handler slog.Handler, interval time.Duration, opts ...LogDrainerOption) *LogDrainer
 func Open(opts ...Option) (*Handle, error)
 func Shutdown(drain time.Duration) error
 func Stats() AllocStats
@@ -56,6 +58,8 @@ func WithAllowedOpcodes(opcodes ...uint32) Option
 func WithBufferBudget(bytes int64) Option
 func WithCallObserver(fn func(CallStats)) Option
 func WithDiagnosticEngine() Option
+func WithMaxDrainBytes(n int) LogDrainerOption
+func WithMaxDrainRounds(n int) LogDrainerOption
 func WithMaxUncollected(n int) Option
 func WithOpcode(opcode uint32) Option
 func WithPoolSize(n int) Option
@@ -79,13 +83,15 @@ type CallStats struct {
 	ExecDuration time.Duration
 	WorkerID uint32
 	OutcomeFlags uint32
+	SpillDuration time.Duration
 	SemWait time.Duration
 	TotalDuration time.Duration
 	InFlight    int
 	Uncollected int
 	Abandoned   int
 	BufBytes int64
-	Poisoned bool
+	ResultBufBytes int64
+	Poisoned       bool
 }
 type Error = ffi.Error
 type Handle struct {
@@ -94,6 +100,7 @@ type Handle struct {
 type LogDrainer struct {
 	// contains filtered or unexported fields
 }
+type LogDrainerOption func(*logDrainerConfig)
 type Option func(*handleConfig)
 type SpinPolicy uint8
 type TraceCarrier interface {
@@ -106,6 +113,7 @@ type TraceFlagsCarrier interface {
 }
 var ErrBadArg
 var ErrBufferBudget
+var ErrBufferBusy
 var ErrBufferInFlight
 var ErrBufferSealed
 var ErrClosed

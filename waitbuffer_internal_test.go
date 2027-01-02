@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -1028,5 +1029,198 @@ func TestResultSizeBoundaries(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Ring completions arrive with cap == len and independent backing arrays, and
+// WaitBuffer returns them 64-byte aligned; pipe-only handles complete the same
+// sizes.
+func TestWaitBuffer_RingResultsAreExactAndPipeOnlyCompletes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ring results have cap==len and independent backing", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		for _, n := range []int{48, 80, 81, 256, 4096} {
+			in1 := echoInput(n)
+			in2 := echoInput(n)
+			if n > 1 {
+				in2[1] ^= 0x55
+			}
+
+			tk1, err := h.Submit(ctx, in1)
+			if err != nil {
+				t.Fatalf("%dB submit 1: %v", n, err)
+			}
+			held1 := completedData(t, h.state, tk1)
+			if cap(held1) != n || len(held1) != n {
+				t.Fatalf("%dB ring completion len=%d cap=%d, want %d/%d", n, len(held1), cap(held1), n, n)
+			}
+
+			buf1, err := h.WaitBuffer(ctx, tk1)
+			if err != nil {
+				t.Fatalf("%dB WaitBuffer 1: %v", n, err)
+			}
+			defer buf1.Free()
+			got1 := buf1.Bytes()
+			if buf1.ID() != 0 {
+				t.Fatalf("%dB ID() = %d, want 0", n, buf1.ID())
+			}
+			if isAligned64(held1) && dataPtr(got1) != dataPtr(held1) {
+				t.Fatalf("%dB WaitBuffer copied an aligned result instead of adopting it", n)
+			}
+			if !isAligned64(got1) || len(got1) != n || cap(got1) != n {
+				t.Fatalf("%dB got aligned=%v len=%d cap=%d", n, isAligned64(got1), len(got1), cap(got1))
+			}
+			if !bytes.Equal(got1, in1) {
+				t.Fatalf("%dB content mismatch", n)
+			}
+
+			tk2, err := h.Submit(ctx, in2)
+			if err != nil {
+				t.Fatalf("%dB submit 2: %v", n, err)
+			}
+			buf2, err := h.WaitBuffer(ctx, tk2)
+			if err != nil {
+				t.Fatalf("%dB WaitBuffer 2: %v", n, err)
+			}
+			defer buf2.Free()
+			got2 := buf2.Bytes()
+			if dataPtr(got1) == dataPtr(got2) {
+				t.Fatalf("%dB two completions share the same backing array", n)
+			}
+			// Mutating buf1 must not affect buf2.
+			got1[0] ^= 0xFF
+			if !bytes.Equal(got2, in2) {
+				t.Fatalf("%dB mutating first result altered second result", n)
+			}
+		}
+	})
+
+	t.Run("pipe-only completes 81..4096B results", func(t *testing.T) {
+		h, err := Open(WithPoolSize(2), WithDiagnosticEngine(), withPipeOnly())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if h.state.ring.Attached() {
+			t.Fatal("expected pipe-only handle without ring")
+		}
+
+		for _, n := range []int{81, 256, 1024, MaxInlineBytes} {
+			in := echoInput(n)
+			got, err := h.Call(ctx, in)
+			if err != nil {
+				t.Fatalf("pipe-only Call(%dB): %v", n, err)
+			}
+			if !bytes.Equal(got, in) {
+				t.Fatalf("pipe-only Call(%dB): content mismatch", n)
+			}
+
+			tk, err := h.Submit(ctx, in)
+			if err != nil {
+				t.Fatalf("pipe-only Submit(%dB): %v", n, err)
+			}
+			buf, err := h.WaitBuffer(ctx, tk)
+			if err != nil {
+				t.Fatalf("pipe-only WaitBuffer(%dB): %v", n, err)
+			}
+			if buf.ID() != 0 || !isAligned64(buf.Bytes()) || !bytes.Equal(buf.Bytes(), in) {
+				_ = buf.Free()
+				t.Fatalf("pipe-only WaitBuffer(%dB): id=%d aligned=%v match=%v",
+					n, buf.ID(), isAligned64(buf.Bytes()), bytes.Equal(buf.Bytes(), in))
+			}
+			if err := buf.Free(); err != nil {
+				t.Fatalf("pipe-only Free(%dB): %v", n, err)
+			}
+		}
+	})
+}
+
+// Call and Wait allocate a result's own size and nothing more: one allocation
+// of the size class Go gives n bytes. Rounding to 64 bytes for WaitBuffer's
+// alignment made a 1-byte Call cost 64 B/op and an 81-byte one 128 for 96.
+func TestCallAndWait_AllocateExactlyTheResultSize(t *testing.T) {
+	h, err := Open(WithPoolSize(2), WithDiagnosticEngine())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+
+	perRun := func(op func()) (allocated, mallocs float64) {
+		const runs, attempts = 1000, 3
+		allocated, mallocs = math.Inf(1), math.Inf(1)
+		op() // first-call setup
+		// The counters are process-wide. What op allocates is in every
+		// attempt; what another goroutine allocates need not be.
+		for range attempts {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				op()
+			}
+			runtime.ReadMemStats(&after)
+			allocated = min(allocated, float64(after.TotalAlloc-before.TotalAlloc)/runs)
+			mallocs = min(mallocs, float64(after.Mallocs-before.Mallocs)/runs)
+		}
+		return allocated, mallocs
+	}
+
+	for _, n := range []int{1, 48, 49, 80, 81, 100, 129, 256, 600, 1024, 4095, 4096} {
+		in := echoInput(n)
+		var boxed any = in
+		// append grows an empty slice to exactly n's size class.
+		class := float64(cap(append([]byte(nil), in...)))
+		check := func(name string, op func()) {
+			allocated, mallocs := perRun(op)
+			// 12 is under the 16 bytes between neighbouring small classes.
+			if allocated > class+12 {
+				t.Errorf("%s %d B: %.1f B/op, want the %.0f B size class", name, n, allocated, class)
+			}
+			if mallocs > 1.5 {
+				t.Errorf("%s %d B: %.2f allocs/op, want 1", name, n, mallocs)
+			}
+		}
+		check("Call", func() {
+			if out, err := h.Call(ctx, in); err != nil || len(out) != n {
+				t.Fatalf("Call: %d bytes, %v", len(out), err)
+			}
+		})
+		check("Wait", func() {
+			tk, err := h.Submit(ctx, boxed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out, err := h.Wait(ctx, tk); err != nil || len(out) != n {
+				t.Fatalf("Wait: %d bytes, %v", len(out), err)
+			}
+		})
+	}
+}
+
+// Every WaitBuffer pays for a Buffer, and a Rust-backed one for its cleanup
+// argument too. One more word in either moves it up a size class: 96 to 112
+// bytes (+17% on an empty result) and 24 to 32.
+func TestBuffer_StaysInItsSizeClass(t *testing.T) {
+	if n := unsafe.Sizeof(Buffer{}); n > 96 {
+		t.Errorf("Buffer is %d bytes, over the 96-byte size class", n)
+	}
+	if n := unsafe.Sizeof(bufferCleanupInfo{}); n > 24 {
+		t.Errorf("bufferCleanupInfo is %d bytes, over the 24-byte size class", n)
+	}
+}
+
+// allocAligned64 is what makes a copied Buffer aligned, so it must hold at every
+// size, whatever class the runtime picks.
+func TestAllocAligned64_EverySizeIsAlignedAndExact(t *testing.T) {
+	for n := 1; n <= MaxInlineBytes; n++ {
+		if b := allocAligned64(n); !isAligned64(b) || len(b) != n || cap(b) != n {
+			t.Fatalf("%d B: aligned %v, len %d cap %d", n, isAligned64(b), len(b), cap(b))
+		}
 	}
 }

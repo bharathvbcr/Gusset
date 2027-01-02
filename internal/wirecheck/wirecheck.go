@@ -26,6 +26,7 @@ import (
 var exported = map[string]error{
 	"ErrBadArg":             gusset.ErrBadArg,
 	"ErrBufferBudget":       gusset.ErrBufferBudget,
+	"ErrBufferBusy":         gusset.ErrBufferBusy,
 	"ErrBufferInFlight":     gusset.ErrBufferInFlight,
 	"ErrBufferSealed":       gusset.ErrBufferSealed,
 	"ErrClosed":             gusset.ErrClosed,

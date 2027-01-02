@@ -30,8 +30,9 @@ type callResult struct {
 // callTiming records Go-side submission timestamps for a ticket when
 // handleState.observer is non-nil.
 type callTiming struct {
-	start   time.Time
-	semWait time.Duration
+	start    time.Time
+	spillDur time.Duration
+	semWait  time.Duration
 }
 
 // pendingObservation holds a completion's CallStats when deliver runs before
@@ -68,6 +69,10 @@ type handleState struct {
 	// current charge. See WithBufferBudget.
 	bufBudget int64
 	bufBytes  atomic.Int64
+	// resultBufBytes tracks live Rust-backed result buffer bytes (WaitBuffer /
+	// CallBuffer results with ID() > 0). Exposed in CallStats.ResultBufBytes
+	// without affecting WithBufferBudget enforcement.
+	resultBufBytes atomic.Int64
 	// closeDone is closed once close has fully released the handle, so a
 	// second concurrent Close waits for the first rather than returning while
 	// workers are still being joined. closeErr is written before closeDone
@@ -122,12 +127,13 @@ type handleState struct {
 	// consumes them. Kept off callResult so the completion channel stays the
 	// same size as HEAD (a uint64 on that struct was +10% B/op on CallParallel).
 	takeIDs map[uint64]uint64
-	// inFlightIDs and inFlightIDCounts track in-flight jobs for Rust-backed
-	// *Buffers by buffer ID (avoiding both *Buffer escape on Submit and any
+	// inFlightIDs and inFlightIDCounts track in-flight jobs for *Buffers by
+	// Buffer.trackingID (avoiding both *Buffer escape on Submit and any
 	// lock/allocation in NewBuffer or Free).
 	inFlightIDs      map[uint64]uint64
 	inFlightIDCounts map[uint64]int32
 	hasInFlightIDs   atomic.Bool
+	nextSynthID      atomic.Uint64
 	// maxUncollected bounds uncollected completed results on this handle (0 = unlimited).
 	maxUncollected int
 	// uncollectedCount mirrors len(completed) under mu so submitPrepared can
@@ -148,10 +154,14 @@ type handleState struct {
 	// observer is the optional per-call telemetry callback (WithCallObserver).
 	// Nil on unobserved handles, keeping GUSSET_FLAG_TELEMETRY clear.
 	observer func(CallStats)
-	// callTimings and pendingObserve are allocated and accessed only when
-	// observer != nil (guarded by mu).
+	// callTimings, pendingObserve, and pendingCollect are allocated and
+	// accessed only when observer != nil (guarded by mu). pendingCollect is
+	// the number of nil entries in pending: calls whose waiter has been sent
+	// its result and has not collected it. It goes up where an entry is set
+	// to nil (deliver, exitDrain) and down in collectLocked, nowhere else.
 	callTimings    map[uint64]callTiming
 	pendingObserve map[uint64]pendingObservation
+	pendingCollect int
 }
 
 // MaxInlineBytes is the 4 KiB inline copy limit for both ingress and egress (R16).
@@ -508,6 +518,18 @@ func shutdownCause(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (%v)", ErrShutdown, err)
 	}
 	return err
+}
+
+// syntheticBufIDBit marks handle-local tracking keys for Go-backed (id == 0)
+// buffers in inFlightIDs. Rust buffer IDs are strictly below ID_CEILING (1<<62),
+// so this bit never collides with any Rust buffer ID and is never passed to Rust.
+const syntheticBufIDBit uint64 = 1 << 63
+
+func (s *handleState) nextSyntheticBufID() uint64 {
+	if s == nil {
+		return 0
+	}
+	return syntheticBufIDBit | s.nextSynthID.Add(1)
 }
 
 func (s *handleState) isBufInFlight(id uint64) bool {

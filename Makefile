@@ -519,24 +519,34 @@ ALLOC_BOUNDS ?= \
 	-max GussetCallResult/0B=0 -max-bytes GussetCallResult/0B=16 \
 	-max GussetCallResult/48B=1 -max-bytes GussetCallResult/48B=64 \
 	-max GussetCallResult/49B=1 -max-bytes GussetCallResult/49B=80 \
+	-max GussetCallResult/80B=1 -max-bytes GussetCallResult/80B=96 \
+	-max GussetCallResult/81B=1 -max-bytes GussetCallResult/81B=112 \
 	-max GussetCallResult/256B=1 -max-bytes GussetCallResult/256B=272 \
 	-max GussetCallResult/1024B=1 -max-bytes GussetCallResult/1024B=1040 \
 	-max GussetCallResult/4096B=1 -max-bytes GussetCallResult/4096B=4160 \
+	-max GussetCallResult/4097B=1 -max-bytes GussetCallResult/4097B=4928 \
 	-max GussetSubmitWaitResult/0B=0 -max-bytes GussetSubmitWaitResult/0B=16 \
 	-max GussetSubmitWaitResult/48B=1 -max-bytes GussetSubmitWaitResult/48B=64 \
 	-max GussetSubmitWaitResult/49B=1 -max-bytes GussetSubmitWaitResult/49B=80 \
+	-max GussetSubmitWaitResult/80B=1 -max-bytes GussetSubmitWaitResult/80B=96 \
+	-max GussetSubmitWaitResult/81B=1 -max-bytes GussetSubmitWaitResult/81B=112 \
 	-max GussetSubmitWaitResult/256B=1 -max-bytes GussetSubmitWaitResult/256B=272 \
 	-max GussetSubmitWaitResult/1024B=1 -max-bytes GussetSubmitWaitResult/1024B=1040 \
 	-max GussetSubmitWaitResult/4096B=1 -max-bytes GussetSubmitWaitResult/4096B=4160 \
 	-max GussetSubmitWaitResult/4097B=1 -max-bytes GussetSubmitWaitResult/4097B=4928 \
 	-max GussetWaitBuffer/0B=1 -max-bytes GussetWaitBuffer/0B=192 \
 	-max GussetWaitBuffer/48B=2 -max-bytes GussetWaitBuffer/48B=324 \
+	-max GussetWaitBuffer/80B=2 -max-bytes GussetWaitBuffer/80B=384 \
+	-max GussetWaitBuffer/81B=2 -max-bytes GussetWaitBuffer/81B=368 \
 	-max GussetWaitBuffer/256B=2 -max-bytes GussetWaitBuffer/256B=448 \
 	-max GussetWaitBuffer/1024B=2 -max-bytes GussetWaitBuffer/1024B=1216 \
 	-max GussetWaitBuffer/4096B=2 -max-bytes GussetWaitBuffer/4096B=4288 \
+	-max GussetWaitBuffer/4097B=3 -max-bytes GussetWaitBuffer/4097B=232 \
 	-max GussetWaitBufferResultSize/0B=1 -max-bytes GussetWaitBufferResultSize/0B=128 \
 	-max GussetWaitBufferResultSize/48B=2 -max-bytes GussetWaitBufferResultSize/48B=288 \
 	-max GussetWaitBufferResultSize/49B=2 -max-bytes GussetWaitBufferResultSize/49B=192 \
+	-max GussetWaitBufferResultSize/80B=2 -max-bytes GussetWaitBufferResultSize/80B=304 \
+	-max GussetWaitBufferResultSize/81B=2 -max-bytes GussetWaitBufferResultSize/81B=288 \
 	-max GussetWaitBufferResultSize/256B=2 -max-bytes GussetWaitBufferResultSize/256B=384 \
 	-max GussetWaitBufferResultSize/1024B=2 -max-bytes GussetWaitBufferResultSize/1024B=1152 \
 	-max GussetWaitBufferResultSize/4096B=2 -max-bytes GussetWaitBufferResultSize/4096B=4256 \

@@ -1,27 +1,32 @@
-// Command pinparity fails when a Go module or a CI workflow stops naming the
-// exact Go and Rust toolchains this repository builds with.
+// Command pinparity fails when a Go module, Cargo manifest, or CI workflow
+// stops naming the exact Go, Rust, and Alpine container toolchains pinned in
+// tools/ci/versions.env.
 //
 // It checks:
-//   - every tracked go.mod declares `go <expected>` (bench/seed/esc is exempt
+//   - every tracked go.mod declares `go <GO_VERSION>` (bench/seed/esc is exempt
 //     by name: it reproduces a Go 1.24.7 column, DECISIONS.md 2026-11-16 and
-//     2026-12-19), and any `toolchain` directive matches;
-//   - rust-toolchain.toml, if one exists, names the expected Rust release (the
-//     repository has none on purpose: the nightly, 1.97-skew and 1.100-floor
-//     CI legs select their toolchain with `rustup default`, which a
-//     rust-toolchain.toml would override);
+//     2026-12-19), and any `toolchain` directive matches `GO_TOOLCHAIN`;
+//   - every tracked Cargo.toml declares `rust-version` matching `RUST_FLOOR`
+//     (or `rust-version.workspace = true` for workspace members), with a
+//     by-name exemption for bench/r14/engine_b/Cargo.toml at `RUST_SKEW`;
+//   - rust-toolchain.toml, if one exists, names `RUST_RELEASE` (the repository
+//     has none on purpose: the nightly, skew and floor CI legs select their
+//     toolchain with `rustup default`, which a rust-toolchain.toml would
+//     override);
 //   - every toolchain a workflow names (go-version, toolchain,
 //     rust-toolchain, --default-toolchain, cargo +X, rustup toolchain
 //     install/default, rustup target add --toolchain, RUSTUP_TOOLCHAIN,
-//     GOTOOLCHAIN) is on an allow list: the expected Go
-//     and Rust releases, the Rust floor's first release (rustFloorRelease),
-//     the listed two-part Rust versions, a dated RUST_NIGHTLY/RUST_BETA the
-//     same workflow defines (a Go release candidate needs its own entry,
-//     added with the workflow that runs it). Anything else
-//     fails, so a new spelling of "float" is refused rather than missed; an
-//     exempt module the listing did not return, and workflows that name no
+//     GOTOOLCHAIN, golang:*-alpine images) is on an allow list derived from
+//     tools/ci/versions.env: GO_VERSION, GO_TOOLCHAIN, RUST_RELEASE, exact
+//     RUST_FLOOR, RUST_SKEW, GOLANG_ALPINE_IMAGE (or $GOLANG_ALPINE_IMAGE in
+//     a step that sources tools/ci/versions.env), or a dated RUST_NIGHTLY/RUST_BETA the
+//     same workflow defines. Anything else fails, so a new spelling of "float"
+//     (including a two-part floor pin) is refused rather than missed; an exempt
+//     module/manifest the listing did not return, and workflows that name no
 //     toolchain at all, fail too;
 //   - optionally, a release-train manifest's gusset pin is within the lag
-//     limit of a sibling checkout.
+//     limit of a sibling checkout (and may override GO_VERSION/GO_TOOLCHAIN/
+//     RUST_RELEASE when passed via -manifest).
 package main
 
 import (
@@ -36,20 +41,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/bharathvbcr/gusset/tools/ci/versionsenv"
 )
 
-const (
-	defaultGoVersion   = "1.27.5"
-	defaultGoToolchain = "go1.27.5"
-	defaultRustRelease = "1.101.0"
-	// rustFloorRelease is the first release of the rust-version floor
-	// (Cargo.toml rust-version = "1.100"). The allocator-api leg pins it
-	// exactly, because it is the lane that proves the floor still builds;
-	// it is the one exact Rust version besides the release one a workflow
-	// may name.
-	rustFloorRelease = "1.100.0"
-	defaultMaxLag    = 50
-)
+const defaultMaxLag = 50
 
 // goLineExempt names the modules allowed to keep their own go line, with the
 // line they must keep. A module listed here that moves is also a failure, so
@@ -58,11 +54,11 @@ var goLineExempt = map[string]string{
 	"bench/seed/esc/go.mod": "1.24",
 }
 
-// rustTwoPartAllowed are the two-part Rust versions a workflow may name: the
-// rust-version floor (Cargo.toml rust-version = "1.100") and the 1.97 skew
-// engine of the allocator-api job. Both are deliberate and are not exact
-// releases, so they are listed rather than compared.
-var rustTwoPartAllowed = map[string]bool{"1.100": true, "1.97": true}
+// cargoMSRVExempt names the Cargo.toml manifests allowed to pin RUST_SKEW
+// instead of RUST_FLOOR.
+var cargoMSRVExempt = map[string]bool{
+	"bench/r14/engine_b/Cargo.toml": true,
+}
 
 // datedChannelEnv are the workflow env variables that may hold a Rust
 // toolchain, each with the dated form its value must have.
@@ -86,9 +82,15 @@ var (
 )
 
 var (
-	reGoDirective        = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
-	reToolchainDirective = regexp.MustCompile(`(?m)^toolchain\s+(\S+)\s*$`)
-	reRustChannel        = regexp.MustCompile(`(?m)^\s*channel\s*=\s*"([^"]+)"\s*$`)
+	reGoDirective               = regexp.MustCompile(`(?m)^go\s+(\S+)\s*$`)
+	reToolchainDirective        = regexp.MustCompile(`(?m)^toolchain\s+(\S+)\s*$`)
+	reRustChannel               = regexp.MustCompile(`(?m)^\s*channel\s*=\s*"([^"]+)"\s*$`)
+	reCargoSection              = regexp.MustCompile(`^\s*\[+\s*([^\[\]]+?)\s*\]+\s*(?:#.*)?$`)
+	reCargoRustVersion          = regexp.MustCompile(`^\s*rust-version\s*=\s*(?:"([^"]+)"|'([^']+)')\s*(?:#.*)?$`)
+	reCargoRustVersionWorkspace = regexp.MustCompile(`^\s*rust-version(?:\.workspace\s*=\s*true|\s*=\s*\{\s*workspace\s*=\s*true\s*\})\s*(?:#.*)?$`)
+	reGolangAlpineRef           = regexp.MustCompile(`\bgolang:[^\s"'` + "`" + `\\]*-alpine[^\s"'` + "`" + `\\]*`)
+	reGolangAlpineVar           = regexp.MustCompile(`\$\{?GOLANG_ALPINE_IMAGE\}?\b`)
+	reSourcesVersionsEnv        = regexp.MustCompile(`(?:^[ \t]*|[;&|]\s*)(?:\.|source)\s+\S*tools/ci/versions\.env\b`)
 
 	// Every place a workflow names a toolchain. Each captured value must be on
 	// the allow list (allowedRust, allowedGo, allowedGoToolchain): a value
@@ -170,24 +172,23 @@ func measureLocalCommitLag(repoDir, pinnedSHA string) (int, bool) {
 	return n, true
 }
 
-// goModules lists the go.mod files git tracks under root, so a module added
-// later is checked without editing this tool. Outside a git checkout (the
-// tests' fixtures) it falls back to walking the tree.
-func goModules(root string) ([]string, error) {
-	out, err := exec.Command("git", "-C", root, "ls-files", "-z", "--", "go.mod", "**/go.mod").Output()
+// trackedFilesByName lists git-tracked files matching name under root, falling
+// back to WalkDir outside a git checkout (the tests' fixtures).
+func trackedFilesByName(root, name string) ([]string, error) {
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z", "--", name, "**/"+name).Output()
 	if err == nil {
-		var mods []string
+		var files []string
 		for _, p := range strings.Split(string(out), "\x00") {
 			if p != "" {
-				mods = append(mods, filepath.ToSlash(p))
+				files = append(files, filepath.ToSlash(p))
 			}
 		}
-		if len(mods) > 0 {
-			sort.Strings(mods)
-			return mods, nil
+		if len(files) > 0 {
+			sort.Strings(files)
+			return files, nil
 		}
 	}
-	var mods []string
+	var files []string
 	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -195,24 +196,75 @@ func goModules(root string) ([]string, error) {
 		if d.IsDir() && (d.Name() == ".git" || d.Name() == "target") {
 			return filepath.SkipDir
 		}
-		if !d.IsDir() && d.Name() == "go.mod" {
+		if !d.IsDir() && d.Name() == name {
 			rel, err := filepath.Rel(root, path)
 			if err != nil {
 				return err
 			}
-			mods = append(mods, filepath.ToSlash(rel))
+			files = append(files, filepath.ToSlash(rel))
 		}
 		return nil
 	})
-	sort.Strings(mods)
-	return mods, walkErr
+	sort.Strings(files)
+	return files, walkErr
+}
+
+// goModules lists the go.mod files git tracks under root, so a module added
+// later is checked without editing this tool.
+func goModules(root string) ([]string, error) {
+	return trackedFilesByName(root, "go.mod")
+}
+
+// cargoManifests lists the Cargo.toml files git tracks under root.
+func cargoManifests(root string) ([]string, error) {
+	return trackedFilesByName(root, "Cargo.toml")
+}
+
+// cargoMSRV is what one Cargo.toml says about rust-version, in the two sections
+// where Cargo reads it.
+type cargoMSRV struct {
+	hasPackage, isRoot bool
+	pkg, workspacePkg  string // literal value, "" when absent
+	inherits           bool   // [package] takes the workspace's value
+}
+
+func parseCargoMSRV(text string) cargoMSRV {
+	var c cargoMSRV
+	section := ""
+	for _, line := range strings.Split(text, "\n") {
+		if m := reCargoSection.FindStringSubmatch(line); m != nil {
+			section = m[1]
+			c.hasPackage = c.hasPackage || section == "package"
+			c.isRoot = c.isRoot || section == "workspace" || strings.HasPrefix(section, "workspace.")
+			continue
+		}
+		if section == "package" && reCargoRustVersionWorkspace.MatchString(line) {
+			c.inherits = true
+		}
+		if m := reCargoRustVersion.FindStringSubmatch(line); m != nil {
+			switch section {
+			case "package":
+				c.pkg = m[1] + m[2]
+			case "workspace.package":
+				c.workspacePkg = m[1] + m[2]
+			}
+		}
+	}
+	return c
 }
 
 func checkGussetParity(opts options) []string {
 	var problems []string
-	expectedGo := defaultGoVersion
-	expectedTC := defaultGoToolchain
-	expectedRust := defaultRustRelease
+	envPins, err := versionsenv.LoadFromRoot(opts.Root)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	expectedGo := envPins.GoVersion
+	expectedTC := envPins.GoToolchain
+	expectedRust := envPins.RustRelease
+	expectedRustFloor := envPins.RustFloor
+	expectedRustSkew := envPins.RustSkew
+	expectedAlpineImage := envPins.GolangAlpineImage
 	maxLag := opts.MaxLag
 	if maxLag <= 0 {
 		maxLag = defaultMaxLag
@@ -251,6 +303,15 @@ func checkGussetParity(opts options) []string {
 					maxLag = m.LagLimits.MaxCommits
 				}
 			}
+		}
+	}
+
+	if goMinor, err := versionsenv.MajorMinor(expectedGo); err != nil {
+		problems = append(problems, fmt.Sprintf("%s: GO_VERSION %v", versionsenv.RelPath, err))
+	} else {
+		wantPrefix := "golang:" + goMinor + "-alpine@"
+		if !strings.HasPrefix(expectedAlpineImage, wantPrefix) || !versionsenv.IsDigestPinned(expectedAlpineImage) {
+			problems = append(problems, fmt.Sprintf("%s: GOLANG_ALPINE_IMAGE=%q must match %ssha256:<64 hex> for Go %s", versionsenv.RelPath, expectedAlpineImage, wantPrefix, expectedGo))
 		}
 	}
 
@@ -306,6 +367,56 @@ func checkGussetParity(opts options) []string {
 		}
 	}
 
+	cargos, err := cargoManifests(opts.Root)
+	if err != nil {
+		problems = append(problems, fmt.Sprintf("listing Cargo.toml files: %v", err))
+	}
+	if !contains(cargos, "Cargo.toml") {
+		problems = append(problems, "missing Cargo.toml")
+	}
+	floorMinor, floorErr := versionsenv.MajorMinor(expectedRustFloor)
+	if floorErr != nil {
+		problems = append(problems, fmt.Sprintf("%s: RUST_FLOOR %v", versionsenv.RelPath, floorErr))
+	}
+	wantCargoMSRV := expectedRustFloor
+	if floorErr == nil && strings.HasSuffix(expectedRustFloor, ".0") {
+		wantCargoMSRV = floorMinor
+	}
+	for _, rel := range cargos {
+		raw, err := os.ReadFile(filepath.Join(opts.Root, filepath.FromSlash(rel)))
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", rel, err))
+			continue
+		}
+		c := parseCargoMSRV(string(raw))
+		if cargoMSRVExempt[rel] {
+			got := c.pkg
+			if got == "" {
+				got = "(missing)"
+			}
+			if got != expectedRustSkew {
+				problems = append(problems, fmt.Sprintf("%s: declares rust-version = %q, but it is exempt only at RUST_SKEW=%q", rel, got, expectedRustSkew))
+			}
+			continue
+		}
+		for _, got := range []string{c.workspacePkg, c.pkg} {
+			if got != "" && got != wantCargoMSRV && got != expectedRustFloor {
+				problems = append(problems, fmt.Sprintf("%s: declares rust-version = %q, expected %q (from RUST_FLOOR=%s)", rel, got, wantCargoMSRV, expectedRustFloor))
+			}
+		}
+		switch {
+		case c.inherits && c.isRoot && c.workspacePkg == "":
+			problems = append(problems, fmt.Sprintf("%s: declares rust-version.workspace = true, but standalone/root manifests must declare rust-version = %q", rel, wantCargoMSRV))
+		case !c.inherits && c.pkg == "" && (c.hasPackage || c.workspacePkg == ""):
+			problems = append(problems, fmt.Sprintf("%s: missing rust-version (expected %q or rust-version.workspace = true)", rel, wantCargoMSRV))
+		}
+	}
+	for rel := range cargoMSRVExempt {
+		if !contains(cargos, rel) {
+			problems = append(problems, fmt.Sprintf("%s: exempt Cargo.toml not found among the Cargo.toml files listed; the listing missed it or it moved, and cargoMSRVExempt must follow", rel))
+		}
+	}
+
 	rustTomlPath := filepath.Join(opts.Root, "rust-toolchain.toml")
 	if raw, err := os.ReadFile(rustTomlPath); err == nil {
 		got := "(missing)"
@@ -343,7 +454,7 @@ func checkGussetParity(opts options) []string {
 	checked, pins := 0, 0
 	for _, rel := range wfRels {
 		checked++
-		p, n := workflowPinProblems(rel, wfTexts[rel], wfTexts, expectedGo, expectedTC, expectedRust)
+		p, n := workflowPinProblems(rel, wfTexts[rel], wfTexts, expectedGo, expectedTC, expectedRust, expectedRustFloor, expectedRustSkew, expectedAlpineImage)
 		problems = append(problems, p...)
 		pins += n
 	}
@@ -475,7 +586,7 @@ func reusableCallerInputs(allWorkflows map[string]string, targetRel, inputName s
 
 // workflowPinProblems checks every toolchain one workflow names against the
 // allow list and returns the problems and how many pins it looked at.
-func workflowPinProblems(rel, text string, allWorkflows map[string]string, expectedGo, expectedTC, expectedRust string) ([]string, int) {
+func workflowPinProblems(rel, text string, allWorkflows map[string]string, expectedGo, expectedTC, expectedRust, expectedRustFloor, expectedRustSkew, expectedAlpineImage string) ([]string, int) {
 	var problems []string
 	pins := 0
 
@@ -571,7 +682,7 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 	}
 
 	allowedRust := func(v string) bool {
-		if v == expectedRust || v == rustFloorRelease || rustTwoPartAllowed[v] {
+		if v == expectedRust || v == expectedRustFloor || v == expectedRustSkew {
 			return true
 		}
 		if rel == leadingEdgeWorkflow && leadingEdgeRustAllowed[v] {
@@ -633,6 +744,36 @@ func workflowPinProblems(rel, text string, allWorkflows map[string]string, expec
 			problems = append(problems, fmt.Sprintf("%s: GOTOOLCHAIN %s, expected local or %s", rel, v, expectedTC))
 		}
 	}
+
+	// Each step is its own shell, so versions.env counts only for the step that
+	// sources it, from the sourcing line on.
+	sourcesVersions := false
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		code := reYAMLComment.ReplaceAllString(line, "")
+		if strings.HasPrefix(line, "      - ") {
+			sourcesVersions = false
+		}
+		if reSourcesVersionsEnv.MatchString(code) {
+			sourcesVersions = true
+		}
+		for _, m := range reGolangAlpineRef.FindAllString(code, -1) {
+			pins++
+			v := toolchainValue(m)
+			if v != expectedAlpineImage {
+				problems = append(problems, fmt.Sprintf("%s: Alpine Go image %s, expected %s or $GOLANG_ALPINE_IMAGE", rel, v, expectedAlpineImage))
+			}
+		}
+		for range reGolangAlpineVar.FindAllString(code, -1) {
+			pins++
+			if !sourcesVersions {
+				problems = append(problems, fmt.Sprintf("%s: references $GOLANG_ALPINE_IMAGE without sourcing %s", rel, versionsenv.RelPath))
+			}
+		}
+	}
 	return problems, pins
 }
 
@@ -659,5 +800,5 @@ func main() {
 		}
 		os.Exit(1)
 	}
-	fmt.Println("pinparity: OK (go.mod lines, CI workflow Go and Rust pins aligned)")
+	fmt.Println("pinparity: OK (go.mod lines, Cargo.toml rust-version, CI workflow Go and Rust pins aligned)")
 }

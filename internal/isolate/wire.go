@@ -229,6 +229,7 @@ var wireSentinels = []sentinelEntry{
 	{tag: "ticket_busy", err: gusset.ErrTicketBusy},
 	{tag: "too_many_uncollected", err: gusset.ErrTooManyUncollected},
 	{tag: "buffer_budget", err: gusset.ErrBufferBudget},
+	{tag: "buffer_busy", err: gusset.ErrBufferBusy},
 	{tag: "buffer_sealed", err: gusset.ErrBufferSealed},
 	{tag: "buffer_in_flight", err: gusset.ErrBufferInFlight},
 	{tag: "opcode_not_allowed", err: gusset.ErrOpcodeNotAllowed},

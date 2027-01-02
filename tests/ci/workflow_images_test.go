@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/gusset/tools/ci/versionsenv"
 )
 
 // Container-image and rustup-init pinning (ft-415ddf1f criterion 7).
@@ -23,11 +25,14 @@ import (
 var (
 	// repo:tag@sha256:<64 hex>. The tag is kept beside the digest so a human can
 	// read what the digest is and a bump tool can find the line.
-	digestRef      = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
-	imageKeyLine   = regexp.MustCompile(`^\s*(?:- )?(container|image):\s*(.*)$`)
-	dockerUsesLine = regexp.MustCompile(`^\s*(?:- )?uses:\s*docker://(\S+)`)
-	rustupPipe     = regexp.MustCompile(`rustup\.rs\b`)
-	versionsVar    = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)=(.*)$`)
+	digestRef         = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
+	imageKeyLine      = regexp.MustCompile(`^\s*(?:- )?(container|image):\s*(.*)$`)
+	dockerUsesLine    = regexp.MustCompile(`^\s*(?:- )?uses:\s*docker://(\S+)`)
+	rustupPipe        = regexp.MustCompile(`rustup\.rs\b`)
+	versionsVar       = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)=(.*)$`)
+	versionsEnvSource = regexp.MustCompile(`(?:^[ \t]*|[;&|]\s*)(?:\.|source)\s+\S*tools/ci/versions\.env\b`)
+	// A step at its fixed indent, whatever key opens it (workflowSteps).
+	stepBoundaryLine = regexp.MustCompile(`^ {6}- `)
 )
 
 // splitComment separates a trailing ` # comment` from a YAML value.
@@ -101,6 +106,10 @@ type imageUse struct {
 }
 
 func containerImages(lines []string) []imageUse {
+	return containerImagesWithVars(lines, nil)
+}
+
+func containerImagesWithVars(lines []string, versionsVars map[string]string) []imageUse {
 	var out []imageUse
 	for i, l := range lines {
 		if isComment(l) {
@@ -124,7 +133,7 @@ func containerImages(lines []string) []imageUse {
 		}
 		out = append(out, imageUse{i + 1, unquote(v), c})
 	}
-	return append(out, commandImages(lines)...)
+	return append(out, commandImagesWithVars(lines, versionsVars)...)
 }
 
 // commandImages returns the image operand of every docker, podman or nerdctl
@@ -139,18 +148,33 @@ func containerImages(lines []string) []imageUse {
 // so `-e BASE=golang:1@sha256:<hex> alpine:3.24` names alpine:3.24, not the
 // digest that sits in an environment variable.
 func commandImages(lines []string) []imageUse {
+	return commandImagesWithVars(lines, nil)
+}
+
+func commandImagesWithVars(lines []string, versionsVars map[string]string) []imageUse {
 	var out []imageUse
+	sourcedVersions := false
 	for _, ll := range logicalLines(lines) {
+		if stepBoundaryLine.MatchString(ll.text) {
+			sourcedVersions = false
+		}
+		if versionsEnvSource.MatchString(ll.text) {
+			sourcedVersions = true
+		}
 		for _, c := range shellCommands(flattenSubst(ll.text, engineWords)) {
 			if ref, ok := imageOperand(c.words); ok {
 				if ref == "" {
 					ref = strings.Join(c.words, " ")
 				}
+				unq := unquote(ref)
+				if (unq == "$GOLANG_ALPINE_IMAGE" || unq == "${GOLANG_ALPINE_IMAGE}") && sourcedVersions && versionsVars["GOLANG_ALPINE_IMAGE"] != "" {
+					unq = versionsVars["GOLANG_ALPINE_IMAGE"]
+				}
 				comment := "docker/podman run in a run body"
 				if ll.n >= 2 && isComment(lines[ll.n-2]) {
 					comment = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[ll.n-2]), "#"))
 				}
-				out = append(out, imageUse{ll.n, unquote(ref), comment})
+				out = append(out, imageUse{ll.n, unq, comment})
 			}
 		}
 	}
@@ -159,7 +183,11 @@ func commandImages(lines []string) []imageUse {
 
 // containerImageViolations reports an image that is not pinned by digest.
 func containerImageViolations(name string, lines []string) []string {
-	return imageViolations(name, containerImages(lines))
+	return containerImageViolationsWithVars(name, lines, nil)
+}
+
+func containerImageViolationsWithVars(name string, lines []string, versionsVars map[string]string) []string {
+	return imageViolations(name, containerImagesWithVars(lines, versionsVars))
 }
 
 // scriptImageViolations is containerImageViolations for a build script or
@@ -247,12 +275,16 @@ func stepTitle(step []string) string {
 }
 
 func TestEveryContainerImageIsPinnedByDigest(t *testing.T) {
+	versionsVars, err := versionsenv.LoadFile("../../tools/ci/versions.env")
+	if err != nil {
+		t.Fatalf("loading tools/ci/versions.env: %v", err)
+	}
 	uses := map[string][]imageUse{}
 	for name, lines := range workflows(t) {
-		for _, v := range containerImageViolations(name, lines) {
+		for _, v := range containerImageViolationsWithVars(name, lines, versionsVars) {
 			t.Error(v)
 		}
-		uses[name] = containerImages(lines)
+		uses[name] = containerImagesWithVars(lines, versionsVars)
 	}
 	// The build scripts CI trusts are held to the same rule: a docker or podman
 	// command in one of them is an image pulled outside every workflow.
@@ -261,7 +293,7 @@ func TestEveryContainerImageIsPinnedByDigest(t *testing.T) {
 		for _, v := range scriptImageViolations(p, lines) {
 			t.Error(v)
 		}
-		uses[p] = commandImages(lines)
+		uses[p] = commandImagesWithVars(lines, versionsVars)
 	}
 	for _, v := range imageDriftViolations(uses) {
 		t.Error(v)
@@ -508,6 +540,52 @@ func TestPlantedImageViolationsAreCaught(t *testing.T) {
 		"a.yml": containerImages([]string{"    container: golang:1.27-alpine@" + digest + " # c", "    container: golang:1.27-alpine@" + digest + " # c"}),
 	}); len(d) != 0 {
 		t.Errorf("one digest used twice was flagged as drift: %v", d)
+	}
+
+	// $GOLANG_ALPINE_IMAGE resolves through tools/ci/versions.env only when
+	// sourced earlier in the step, and still enforces digest pinning.
+	pinnedVars := map[string]string{"GOLANG_ALPINE_IMAGE": "golang:1.27-alpine@" + digest}
+	unpinnedVars := map[string]string{"GOLANG_ALPINE_IMAGE": "golang:1.27-alpine"}
+	sourcedRun := []string{
+		"      - name: Run musl",
+		"        run: |",
+		"          . tools/ci/versions.env",
+		`          docker run --rm "$GOLANG_ALPINE_IMAGE" true`,
+	}
+	unsourcedRun := []string{
+		"      - name: Run musl",
+		"        run: |",
+		`          docker run --rm "$GOLANG_ALPINE_IMAGE" true`,
+	}
+	// Each step is a new shell, whatever key opens it.
+	otherStepRun := []string{
+		"      - name: Read the pins",
+		"        run: |",
+		"          . tools/ci/versions.env",
+		"      - if: always()",
+		"        run: |",
+		`          docker run --rm "$GOLANG_ALPINE_IMAGE" true`,
+	}
+	otherVarRun := []string{
+		"      - name: Run musl",
+		"        run: |",
+		"          . tools/ci/versions.env",
+		`          docker run --rm "$OTHER_IMAGE" true`,
+	}
+	if v := containerImageViolationsWithVars("x.yml", sourcedRun, pinnedVars); len(v) != 0 {
+		t.Errorf("sourced $GOLANG_ALPINE_IMAGE with pinned digest was flagged: %v", v)
+	}
+	if v := containerImageViolationsWithVars("x.yml", unsourcedRun, pinnedVars); len(v) == 0 {
+		t.Error("unsourced $GOLANG_ALPINE_IMAGE was not caught")
+	}
+	if v := containerImageViolationsWithVars("x.yml", otherStepRun, pinnedVars); len(v) == 0 {
+		t.Error("$GOLANG_ALPINE_IMAGE sourced only in an earlier step was not caught")
+	}
+	if v := containerImageViolationsWithVars("x.yml", sourcedRun, unpinnedVars); len(v) == 0 {
+		t.Error("sourced $GOLANG_ALPINE_IMAGE resolving to unpinned tag was not caught")
+	}
+	if v := containerImageViolationsWithVars("x.yml", otherVarRun, pinnedVars); len(v) == 0 {
+		t.Error("unknown $OTHER_IMAGE variable was not caught")
 	}
 }
 

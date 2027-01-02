@@ -242,6 +242,9 @@ jobs:
           set -euo pipefail
           go vet ./...
           go test -timeout 10m ./...
+          GOWORK=off go -C tools/gussetvet vet ./...
+          GOWORK=off go -C tools/gussetvet test -count=1 ./...
+          GOWORK=off go -C bench/r14/host vet ./...
 
   # The Rust half of the same promise. rust-version in Cargo.toml (1.100, an
   # owner decision of 2026-11-12 that overrides the latest-minus-one floor in
@@ -265,7 +268,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
-          toolchain: '1.100'
+          toolchain: '1.100.0'
           components: clippy, llvm-tools
 
       - name: Set up Go
@@ -281,12 +284,18 @@ jobs:
         run: go generate ./internal/ffi
 
       - name: Clippy on the floor
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path bench/r14/engine_a/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust and Go tests on the floor
         run: |
           set -euo pipefail
           cargo test --locked --workspace
+          cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
+          cargo test --locked --manifest-path bench/r14/engine_a/Cargo.toml
           go test -timeout 10m ./...
 
   # The stable Allocator trait (Rust 1.100, the floor) is always compiled in, so
@@ -744,9 +753,10 @@ jobs:
   # golang:1.27-alpine and golang:1.27.5-alpine3.25 that day; image config
   # GOLANG_VERSION=1.27.5, created 2026-12-16; its linux/amd64 manifest is
   # sha256:bb0124fd...). A tag can be moved under a required check; a digest
-  # cannot. Every setup-go step names the same Go patch, so bump the digest
-  # with go.mod's go line and the setup-go pins. Bump all musl jobs together
-  # (tests/ci fails if they differ):
+  # cannot. The digest is GOLANG_ALPINE_IMAGE in tools/ci/versions.env. Every
+  # setup-go step names the same Go patch, so bump it with GO_VERSION, go.mod's
+  # go line, the setup-go pins and the two digests the leading-edge workflows
+  # spell out (pinparity and tests/ci fail if any differ):
   #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
   #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
   #     https://registry-1.docker.io/v2/library/golang/manifests/1.27.5-alpine
@@ -788,13 +798,14 @@ jobs:
       - name: Run R14 sealed staticlibs suite in Alpine musl container
         run: |
           set -euo pipefail
+          . tools/ci/versions.env
           env | grep '^GUSSET_' > /tmp/gusset.env
-          # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+          # Pinned by digest in tools/ci/versions.env (GOLANG_ALPINE_IMAGE / GOLANG_ALPINE_DATE).
           docker run --rm -i \
             --env-file /tmp/gusset.env \
             -v "$GITHUB_WORKSPACE:/work" \
             -w /work \
-            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            "$GOLANG_ALPINE_IMAGE" \
             sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils
@@ -878,13 +889,14 @@ jobs:
       - name: Run musl stack, unwind, and panic-firewall suite in Alpine container
         run: |
           set -euo pipefail
+          . tools/ci/versions.env
           env | grep '^GUSSET_' > /tmp/gusset.env
-          # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+          # Pinned by digest in tools/ci/versions.env (GOLANG_ALPINE_IMAGE / GOLANG_ALPINE_DATE).
           docker run --rm -i \
             --env-file /tmp/gusset.env \
             -v "$GITHUB_WORKSPACE:/work" \
             -w /work \
-            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            "$GOLANG_ALPINE_IMAGE" \
             sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev
@@ -960,14 +972,15 @@ jobs:
       - name: Run Rust beta static-pie and -crt-static checks in Alpine container
         run: |
           set -euo pipefail
+          . tools/ci/versions.env
           env | grep '^GUSSET_' > /tmp/gusset.env
-          # golang:1.27.5-alpine, Go 1.27.5, Alpine 3.25, digest checked 2026-12-19
+          # Pinned by digest in tools/ci/versions.env (GOLANG_ALPINE_IMAGE / GOLANG_ALPINE_DATE).
           docker run --rm -i \
             --env-file /tmp/gusset.env \
             -e RUST_BETA="$RUST_BETA" \
             -v "$GITHUB_WORKSPACE:/work" \
             -w /work \
-            golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+            "$GOLANG_ALPINE_IMAGE" \
             sh -euo pipefail <<'EOF'
           . tools/ci/versions.env
           apk add --no-cache build-base musl-dev binutils

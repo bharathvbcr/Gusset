@@ -169,6 +169,7 @@ var wireSentinels = []struct {
 	{"ticket_busy", gusset.ErrTicketBusy},
 	{"too_many_uncollected", gusset.ErrTooManyUncollected},
 	{"buffer_budget", gusset.ErrBufferBudget},
+	{"buffer_busy", gusset.ErrBufferBusy},
 	{"buffer_sealed", gusset.ErrBufferSealed},
 	{"buffer_in_flight", gusset.ErrBufferInFlight},
 	{"opcode_not_allowed", gusset.ErrOpcodeNotAllowed},
