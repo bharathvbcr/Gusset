@@ -5,7 +5,55 @@ use crate::alloc::BufferAlloc;
 use crate::alloc::{BUFFER_ALIGN, count_buffer_alloc, count_buffer_dealloc};
 use std::alloc::Layout;
 use std::alloc::{GlobalAlloc, System};
+#[cfg(unix)]
 use std::io::{Error, ErrorKind, Result};
+
+/// How long a stalled completion write waits before `write_completion`
+/// (pool/completion.rs) logs that the reader is stuck.
+///
+/// It is a log threshold, not a give-up: `write_completion` retries until the
+/// write lands, the handle closes, or the pipe reports a hard error.
+pub(crate) const WRITE_TICKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Upper bound on the backoff sleep between retries on a full pipe.
+pub(crate) const WRITE_TICKET_MAX_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(8);
+
+/// How long a short write may stay stuck, with no further byte accepted, before
+/// the record is reported torn. Generous on purpose: it only decides when to
+/// give up on a reader that has stopped, and a slow one must never qualify.
+///
+/// On a real pipe this is unreachable: records are at most 96 bytes, under
+/// `PIPE_BUF`, so the kernel writes them whole or not at all, and `open` now
+/// refuses any descriptor that is not a pipe. It stays for a descriptor that
+/// is not (tests hand in a socketpair) so a stuck one cannot hang a worker.
+pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(windows)]
+#[path = "sys_windows.rs"]
+mod windows_impl;
+
+#[cfg(windows)]
+pub use windows_impl::*;
+
+/// Completion wake handle type on Unix (file descriptor).
+#[cfg(unix)]
+pub type WakeHandle = i32;
+
+/// Atomic storage for [`WakeHandle`] on Unix.
+#[cfg(unix)]
+pub(crate) type AtomicWakeHandle = std::sync::atomic::AtomicI32;
+
+/// Sentinel value indicating no owned Unix file descriptor.
+#[cfg(unix)]
+pub const INVALID_WAKE_HANDLE: WakeHandle = -1;
+
+/// Reports whether `fd` is a valid non-negative file descriptor.
+#[cfg(unix)]
+#[inline]
+pub fn is_valid_wake_handle(fd: WakeHandle) -> bool {
+    fd >= 0
+}
 
 /// Hard ceiling on a single Rust-owned buffer.
 ///
@@ -178,6 +226,7 @@ impl Drop for RawBuffer {
 /// Thread-scoped on purpose: the process-wide disposition belongs to the host
 /// (Go's runtime owns it), and only writes from Gusset's own workers need the
 /// EPIPE-instead-of-signal behaviour.
+#[cfg(unix)]
 pub fn block_sigpipe_on_this_thread() -> bool {
     // Miri has no pthread_sigmask, and raises no signals to block.
     if cfg!(miri) {
@@ -195,6 +244,7 @@ pub fn block_sigpipe_on_this_thread() -> bool {
 }
 
 /// RAII guard that disables sigaltstack and frees the allocated stack memory on thread exit (R8).
+#[cfg(unix)]
 pub struct SigAltStackGuard {
     /// Base of the mapping, guard page included.
     map_base: *mut libc::c_void,
@@ -202,6 +252,7 @@ pub struct SigAltStackGuard {
     map_len: usize,
 }
 
+#[cfg(unix)]
 impl Drop for SigAltStackGuard {
     fn drop(&mut self) {
         if !self.map_base.is_null() {
@@ -250,7 +301,7 @@ impl Drop for SigAltStackGuard {
 /// successfully. A test takes its verdict from the guard's own `munmap`, not
 /// from probing the freed address range afterwards, which a parallel test's
 /// `mmap` can reuse.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod unmapped_record {
     use std::sync::Mutex;
 
@@ -290,6 +341,7 @@ mod unmapped_record {
 /// that fits in 2 MiB therefore passes whether or not Gusset set the size.
 /// Reading the size back off the thread distinguishes the two on every platform,
 /// which is what makes R8 testable without a musl host.
+#[cfg(unix)]
 pub fn current_thread_stack_size() -> Option<usize> {
     // Miri has no pthread_getattr_np.
     if cfg!(miri) {
@@ -328,6 +380,7 @@ pub fn current_thread_stack_size() -> Option<usize> {
 }
 
 /// Floor for the alternate signal stack: twice Go's own 32 KiB gsignal stack.
+#[cfg(unix)]
 pub const SIGALTSTACK_MIN: usize = 64 * 1024;
 
 /// Size of each worker's alternate signal stack.
@@ -344,6 +397,7 @@ pub const SIGALTSTACK_MIN: usize = 64 * 1024;
 /// may be nearly exhausted, so Go's handler can run at all. It does not make a
 /// Rust stack overflow survivable — Go re-raises a foreign thread's SIGSEGV with
 /// the default action, so the process still exits.
+#[cfg(unix)]
 pub fn sigaltstack_size() -> usize {
     #[cfg(target_os = "linux")]
     {
@@ -363,6 +417,7 @@ pub fn sigaltstack_size() -> usize {
 }
 
 /// The system page size, or 4096 if the system will not say.
+#[cfg(unix)]
 pub(crate) fn page_size() -> usize {
     // SAFETY: `sysconf` takes an integer argument and touches no caller memory.
     match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
@@ -375,6 +430,7 @@ pub(crate) fn page_size() -> usize {
 ///
 /// Go requires SA_ONSTACK handlers to have an alternate stack on threads it did
 /// not create; see [`sigaltstack_size`] for what that does and does not buy.
+#[cfg(unix)]
 pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     // Miri has no sigaltstack or signals. Drop skips a null base.
     if cfg!(miri) {
@@ -424,27 +480,6 @@ pub fn install_sigaltstack() -> Option<SigAltStackGuard> {
     }
 }
 
-/// How long a stalled completion write waits before `write_completion`
-/// (pool/completion.rs) logs that the reader is stuck.
-///
-/// It is a log threshold, not a give-up: `write_completion` retries until the
-/// write lands, the handle closes, or the pipe reports a hard error.
-pub(crate) const WRITE_TICKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Upper bound on the backoff sleep between retries on a full pipe.
-pub(crate) const WRITE_TICKET_MAX_BACKOFF: std::time::Duration =
-    std::time::Duration::from_millis(8);
-
-/// How long a short write may stay stuck, with no further byte accepted, before
-/// the record is reported torn. Generous on purpose: it only decides when to
-/// give up on a reader that has stopped, and a slow one must never qualify.
-///
-/// On a real pipe this is unreachable: records are at most 96 bytes, under
-/// `PIPE_BUF`, so the kernel writes them whole or not at all, and `open` now
-/// refuses any descriptor that is not a pipe. It stays for a descriptor that
-/// is not (tests hand in a socketpair) so a stuck one cannot hang a worker.
-pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// One non-blocking attempt to write a whole completion record (a bare ticket,
 /// or an inline-result record of at most 96 bytes). Records are far below
 /// `PIPE_BUF`, so on a pipe the write is all-or-nothing; the short-write
@@ -455,6 +490,7 @@ pub(crate) const TORN_WRITE_DEADLINE: std::time::Duration = std::time::Duration:
 /// exclusivity lock. A short write is finished inside this call: releasing the
 /// lock between the two halves would let another record interleave and break
 /// framing for every later completion.
+#[cfg(unix)]
 pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
     if fd < 0 {
         return Err(Error::new(
@@ -533,6 +569,7 @@ pub fn write_record_attempt(fd: i32, bytes: &[u8]) -> Result<()> {
 /// reader keeps draining during Close. A descriptor that is not a pipe reports EBADF/EINVAL from
 /// F_GETPIPE_SZ and is left alone — tests hand in other descriptor kinds, and
 /// the ownership contract for those is checked elsewhere.
+#[cfg(unix)]
 pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), String> {
     // Miri has no F_GETPIPE_SZ; its pipes are left at their default size.
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -579,6 +616,7 @@ pub fn ensure_pipe_capacity(fd: i32, bytes: usize) -> std::result::Result<(), St
 /// or socket is not what the reader polls. Sockets are refused as well: the
 /// contract and every caller is `pipe(2)`/`os.Pipe`, and
 /// `ensure_pipe_capacity` sizes it with `F_SETPIPE_SZ`.
+#[cfg(unix)]
 pub fn check_pipe_write_end(fd: i32) -> Result<()> {
     if fd < 0 {
         return Err(Error::new(
@@ -620,10 +658,12 @@ pub fn check_pipe_write_end(fd: i32) -> Result<()> {
 /// On Apple it then sets `F_SETNOSIGPIPE`. That second `fcntl` is compiled out
 /// elsewhere. A failure of it restores the status flags captured before this
 /// call, so a refused `open` leaves the caller's descriptor as it was handed in.
+#[cfg(unix)]
 pub fn set_nonblocking(fd: i32) -> Result<()> {
     set_nonblocking_with(fd, libc_fcntl)
 }
 
+#[cfg(unix)]
 fn libc_fcntl(fd: i32, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int {
     // SAFETY: the caller owns `fd` for this call. `F_GETFL` only reads;
     // `F_SETFL` and `F_SETNOSIGPIPE` only change that descriptor's flags.
@@ -633,6 +673,7 @@ fn libc_fcntl(fd: i32, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int {
 /// [`set_nonblocking`] with the `fcntl` supplied, so a test can fail the call
 /// after `O_NONBLOCK` is set without closing the descriptor. A negative return
 /// is an error, as from `libc::fcntl`, and this reads `errno`.
+#[cfg(unix)]
 pub(crate) fn set_nonblocking_with(
     fd: i32,
     mut fcntl: impl FnMut(i32, libc::c_int, libc::c_int) -> libc::c_int,
@@ -682,6 +723,7 @@ pub(crate) fn set_nonblocking_with(
 /// ownership rules elsewhere exist to prevent. (POSIX leaves the state after
 /// EINTR unspecified; not retrying can at worst leak one descriptor, which is
 /// the safe side.)
+#[cfg(unix)]
 pub fn close_fd(fd: i32) {
     close_fd_with(fd, |fd| {
         // SAFETY: closing a descriptor number the caller owns; see above for
@@ -694,13 +736,14 @@ pub fn close_fd(fd: i32) {
 /// a call makes. A second close of one number cannot be seen from outside: it
 /// returns EBADF, or, once another thread has been handed the number, closes
 /// that thread's file.
+#[cfg(unix)]
 pub(crate) fn close_fd_with(fd: i32, close: impl FnOnce(i32) -> i32) {
     if fd >= 0 {
         close(fd);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

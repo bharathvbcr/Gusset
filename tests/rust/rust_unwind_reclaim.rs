@@ -75,7 +75,7 @@ fn guarded_panic(marker: &str, body: impl FnOnce() -> Result<(), FfiError>) {
 }
 
 /// Opens a handle on a fresh pipe; returns it with the read end to close.
-fn open_handle() -> (*mut Handle, i32) {
+fn open_handle() -> (*mut Handle, common::PipeHandle) {
     let (r, w) = make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
     // SAFETY: `w` is a valid pipe write fd, `&mut handle` is writable, and null
@@ -200,7 +200,7 @@ fn guarded_panic_reclaims_counted_bytes_with_an_open_handle() {
     let code = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK, "gusset_handle_close");
     // SAFETY: `read_end` is the test-owned pipe read end closed once here.
-    unsafe { libc::close(read_end) };
+    common::close_pipe_end(read_end);
     assert_eq!(
         live(),
         baseline,

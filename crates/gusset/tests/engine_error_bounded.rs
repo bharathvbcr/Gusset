@@ -95,5 +95,5 @@ fn a_huge_engine_error_is_capped_on_a_character_boundary() {
     let code = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     // SAFETY: `r` is the test-owned pipe read end closed once here.
-    unsafe { libc::close(r) };
+    common::close_pipe_end(r);
 }

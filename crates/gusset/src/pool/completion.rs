@@ -2,7 +2,7 @@
 
 use super::{Handle, JobError, JobResult, StoredResult, lock_recover, ring, sys};
 use crate::ffi::{LogContext, LogLevel, log_structured};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Why [`write_completion`] stopped without delivering a record.
@@ -31,10 +31,10 @@ pub(super) enum WriteEnd {
 /// The descriptor is read under `lock` on every attempt, and `close` swaps it to
 /// -1 and closes it under the same lock: a write can never land on a number
 /// `close` has already released and the process has reused for another file.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn write_completion(
     lock: &Mutex<()>,
-    fd: &AtomicI32,
+    fd: &sys::AtomicWakeHandle,
     closed: &AtomicBool,
     ticket: u64,
     record: &[u8],
@@ -48,7 +48,7 @@ pub(super) fn write_completion(
 
 fn write_completion_with_ctx(
     lock: &Mutex<()>,
-    fd: &AtomicI32,
+    fd: &sys::AtomicWakeHandle,
     closed: &AtomicBool,
     ticket: u64,
     record: &[u8],
@@ -60,10 +60,11 @@ fn write_completion_with_ctx(
     loop {
         let attempt = {
             let _guard = lock_recover(lock);
-            match fd.load(Ordering::Acquire) {
-                -1 => return Err(WriteEnd::Closed),
-                raw => sys::write_record_attempt(raw, record),
+            let raw = fd.load(Ordering::Acquire);
+            if !sys::is_valid_wake_handle(raw) {
+                return Err(WriteEnd::Closed);
             }
+            sys::write_record_attempt(raw, record)
         };
         match attempt {
             Ok(()) => return Ok(()),
@@ -254,7 +255,7 @@ impl Handle {
     }
 
     /// Hands a finished job's outcome to the reader (see [`Handle::complete_tracked`]).
-    #[cfg(all(test, not(loom)))]
+    #[cfg(all(test, not(loom), unix))]
     pub(super) fn complete(
         &self,
         ticket: u64,

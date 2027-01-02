@@ -12,6 +12,8 @@
 //! table is one: a number one test frees is the next number another test's
 //! `pipe()` is handed.
 
+#![cfg(unix)]
+
 use gusset::ffi::guard::panic_location_count;
 use gusset::ffi::log_event;
 use gusset::header::{CallHeader, GUSSET_FLAG_DIAGNOSTIC_ENGINE};

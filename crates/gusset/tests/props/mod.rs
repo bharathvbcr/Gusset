@@ -427,9 +427,12 @@ pub fn check_job_context(h: CallHeader) {
     assert!(ctx.check().is_err(), "cancel flag ignored");
 }
 
+#[path = "../../../../tests/rust/common/mod.rs"]
+mod common;
+
 struct Rig {
     handle: Arc<Handle>,
-    read_fd: i32,
+    read_fd: common::PipeHandle,
     ring: Option<Arc<Ring>>,
     head: u64,
 }
@@ -439,15 +442,12 @@ fn rig(with_ring: bool) -> &'static Mutex<Rig> {
     static RING_RIG: OnceLock<Mutex<Rig>> = OnceLock::new();
     let cell = if with_ring { &RING_RIG } else { &PIPE_RIG };
     cell.get_or_init(|| {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` is a valid writable 2-element `i32` array for `pipe(2)`.
-        let pipe_rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        assert_eq!(pipe_rc, 0);
-        let handle = Handle::open(1, fds[1]).unwrap_or_else(|e| panic!("open: {e}"));
+        let (r, w) = common::make_pipe();
+        let handle = Handle::open(1, w).unwrap_or_else(|e| panic!("open: {e}"));
         let ring = with_ring.then(|| handle.attach_ring().unwrap_or_else(|e| panic!("ring: {e}")));
         Mutex::new(Rig {
             handle,
-            read_fd: fds[0],
+            read_fd: r,
             ring,
             head: 0,
         })
@@ -455,29 +455,11 @@ fn rig(with_ring: bool) -> &'static Mutex<Rig> {
 }
 
 /// Reads exactly `n` bytes from the completion pipe, failing after 10 s.
-fn read_exact(fd: i32, n: usize) -> Vec<u8> {
-    let mut out = vec![0u8; n];
-    let mut got = 0;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while got < n {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "no completion record within 10 s");
-        // SAFETY: `&mut pfd` points to a valid 1-element `pollfd` array for `poll(2)`.
-        let rc = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32 + 1) };
-        if rc <= 0 {
-            continue;
-        }
-        // SAFETY: `fd` is an open pipe read end and `out[got..]` has `n - got` writable bytes.
-        let r = unsafe { libc::read(fd, out[got..].as_mut_ptr().cast(), n - got) };
-        assert!(r > 0, "completion pipe read returned {r}");
-        got += r as usize;
+fn read_exact(fd: common::PipeHandle, n: usize) -> Vec<u8> {
+    match common::read_exact_within(fd, n, Duration::from_secs(10)) {
+        Some(out) => out,
+        None => panic!("no completion record within 10 s"),
     }
-    out
 }
 
 /// What a completion record carried inline.

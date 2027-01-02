@@ -88,10 +88,7 @@ fn concurrent_respawn_does_not_lose_a_failed_worker() {
         seen.push(read_ticket(r));
     }
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
     assert!(
         seen.contains(&tb) && seen.contains(&tc),
         "accepted work never ran: completions {seen:?}, expected {tb} and {tc}"
@@ -129,10 +126,7 @@ fn only_the_remover_uncounts_a_failed_worker() {
     assert_eq!(read_ticket(r), tb);
     let exited = handle.exited.load(Ordering::Acquire);
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
     assert_eq!(exited, 0, "a failed worker's exit was uncounted twice");
 }
 
@@ -170,10 +164,7 @@ fn a_failed_worker_closed_away_is_not_uncounted() {
         1,
         "a worker removed by close was uncounted by the respawn too"
     );
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }
 
 /// A worker that has counted its exit but not yet ended must still be
@@ -234,10 +225,7 @@ fn a_submit_replaces_a_worker_that_is_still_dying() {
         handle.exited.load(Ordering::Acquire),
     );
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
     assert_eq!(
         seen,
         Some(t),
@@ -295,10 +283,7 @@ fn partial_respawn_awaits_and_removes_failed_workers_before_returning_spawn_erro
     let exited_recovered = handle.exited.load(Ordering::Acquire);
 
     let _ = handle.close();
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 
     assert_eq!(
         workers_after, 0,

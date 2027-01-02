@@ -29,7 +29,7 @@ fn registry_lock() -> std::sync::MutexGuard<'static, ()> {
 /// One handle with its own completion pipe, for tests that open several.
 struct Session {
     handle: Arc<Handle>,
-    read_fd: i32,
+    read_fd: common::PipeHandle,
 }
 
 impl Session {
@@ -60,9 +60,7 @@ impl Session {
         self.handle.close().must("close");
         // SAFETY: `read_fd` is the read end `make_pipe` returned for this
         // session, and nothing else closes it.
-        unsafe {
-            libc::close(self.read_fd);
-        }
+        common::close_pipe_end(self.read_fd);
     }
 }
 

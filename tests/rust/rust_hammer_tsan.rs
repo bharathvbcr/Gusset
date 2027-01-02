@@ -18,6 +18,7 @@
 //!   run fails below a floor of verified results on each path. Supports `GUSSET_HAMMER_SEED` (decimal `u64`) for deterministic
 //!   workload replay and `GUSSET_STRESS` (e.g. `5m`, `30s`, `500ms`) for duration.
 
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use gusset::ffi::alloc::AllocStats;

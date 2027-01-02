@@ -144,13 +144,13 @@ func TestSpinPolicy_FFIOpenFlagNoSpinCompatibility(t *testing.T) {
 	_ = w.Close()
 
 	// Oversized pool with OpenFlagNoSpin set must still be refused as ErrBadArg.
-	if _, err := ffi.HandleOpen((MaxPoolSize+1)|ffi.OpenFlagNoSpin, wfd); !errors.Is(err, ErrBadArg) {
+	if _, err := ffi.HandleOpen((MaxPoolSize+1)|ffi.OpenFlagNoSpin, uintptr(wfd)); !errors.Is(err, ErrBadArg) {
 		_ = syscall.Close(wfd)
 		t.Fatalf("HandleOpen((MaxPoolSize+1)|OpenFlagNoSpin) err = %v, want ErrBadArg", err)
 	}
 
 	// Valid pool with OpenFlagNoSpin opens and closes cleanly.
-	ptr, err := ffi.HandleOpen(2|ffi.OpenFlagNoSpin, wfd)
+	ptr, err := ffi.HandleOpen(2|ffi.OpenFlagNoSpin, uintptr(wfd))
 	if err != nil {
 		_ = syscall.Close(wfd)
 		t.Fatalf("HandleOpen(2|OpenFlagNoSpin) failed: %v", err)
