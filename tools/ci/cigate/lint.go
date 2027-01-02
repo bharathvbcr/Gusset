@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -1329,6 +1330,7 @@ func (c *lintConfig) stepVersionParity() (stepOutcome, error) {
 	installText, _ := os.ReadFile(filepath.Join(c.root, "install.sh"))
 	adoptionText, _ := os.ReadFile(filepath.Join(c.root, "docs", "adoption.md"))
 
+	vpReleaseTag := getEnv(c.env, "GITHUB_REF_TYPE") == "tag" || getEnv(c.env, "GUSSET_RELEASE_TAG") == "1"
 	vpWant := ""
 	checkVal := func(what string, vals []string) bool {
 		if len(vals) != 1 {
@@ -1340,7 +1342,7 @@ func (c *lintConfig) stepVersionParity() (stepOutcome, error) {
 			return false
 		}
 		if vpWant != "" && vals[0] != vpWant {
-			fmt.Fprintf(c.stdout, "::error::version-parity: %s says %s, Cargo.toml says %s\n", what, vals[0], vpWant)
+			fmt.Fprintf(c.stdout, "::error::version-parity: %s says %s, expected %s\n", what, vals[0], vpWant)
 			return false
 		}
 		fmt.Fprintf(c.stdout, "  %s: %s\n", what, vals[0])
@@ -1348,14 +1350,42 @@ func (c *lintConfig) stepVersionParity() (stepOutcome, error) {
 	}
 
 	cargoVers := extractWorkspaceVersion(string(cargoText))
-	if !checkVal("Cargo.toml [workspace.package] version", cargoVers) {
+	if len(cargoVers) != 1 {
+		fmt.Fprintf(c.stdout, "::error::version-parity: Cargo.toml [workspace.package] version: found %d values, want exactly one\n", len(cargoVers))
 		return stepPass, errors.New("version parity failed")
 	}
-	vpWant = cargoVers[0]
+	vpCargo := cargoVers[0]
+	vpIsDev := false
+	if regexp.MustCompile(`^\d+\.\d+\.\d+-dev$`).MatchString(vpCargo) {
+		if vpReleaseTag {
+			fmt.Fprintf(c.stdout, "::error::version-parity: release tag cannot use pre-release version '%s'\n", vpCargo)
+			return stepPass, errors.New("version parity failed")
+		}
+		vpIsDev = true
+		fmt.Fprintf(c.stdout, "  Cargo.toml [workspace.package] version: %s (pre-release dev branch)\n", vpCargo)
+	} else {
+		if !checkVal("Cargo.toml [workspace.package] version", cargoVers) {
+			return stepPass, errors.New("version parity failed")
+		}
+		vpWant = vpCargo
+	}
 
 	failed := false
-	if !checkVal("CHANGELOG.md newest release heading", extractFirstMatch(string(changelogText), `(?m)^## \[([0-9][^\]]*)\]`)) {
-		failed = true
+	changelogVers := extractFirstMatch(string(changelogText), `(?m)^## \[([0-9][^\]]*)\]`)
+	if vpIsDev {
+		if !checkVal("CHANGELOG.md newest release heading", changelogVers) {
+			return stepPass, errors.New("version parity failed")
+		}
+		vpCargoBase := strings.TrimSuffix(vpCargo, "-dev")
+		if !semverLE(changelogVers[0], vpCargoBase) {
+			fmt.Fprintf(c.stdout, "::error::version-parity: CHANGELOG.md newest release (%s) is ahead of Cargo.toml (%s)\n", changelogVers[0], vpCargo)
+			return stepPass, errors.New("version parity failed")
+		}
+		vpWant = changelogVers[0]
+	} else {
+		if !checkVal("CHANGELOG.md newest release heading", changelogVers) {
+			failed = true
+		}
 	}
 	if !checkVal("SECURITY.md supported row", extractAllMatches(string(securityText), `(?m)^\| *`+"`"+`v([^`+"`"+`]*)`+"`"+` *\| *:white_check_mark: *\|`)) {
 		failed = true
@@ -1370,7 +1400,7 @@ func (c *lintConfig) stepVersionParity() (stepOutcome, error) {
 		failed = true
 	}
 
-	releaseWindow, ok := c.checkBakedCommit(string(installText))
+	releaseWindow, ok := c.checkBakedCommit(string(installText), vpReleaseTag)
 	if !ok {
 		failed = true
 	}
@@ -1381,6 +1411,28 @@ func (c *lintConfig) stepVersionParity() (stepOutcome, error) {
 		return stepNotVerified, nil
 	}
 	return stepPass, nil
+}
+
+func semverLE(a, b string) bool {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	if len(pa) != 3 || len(pb) != 3 {
+		return false
+	}
+	for i := range 3 {
+		na, errA := strconv.Atoi(pa[i])
+		nb, errB := strconv.Atoi(pb[i])
+		if errA != nil || errB != nil {
+			return false
+		}
+		if na < nb {
+			return true
+		}
+		if na > nb {
+			return false
+		}
+	}
+	return true
 }
 
 func extractWorkspaceVersion(cargoToml string) []string {
@@ -1419,7 +1471,7 @@ func extractAllMatches(text, pattern string) []string {
 	return out
 }
 
-func (c *lintConfig) checkBakedCommit(installText string) (releaseWindow bool, ok bool) {
+func (c *lintConfig) checkBakedCommit(installText string, releaseTag bool) (releaseWindow bool, ok bool) {
 	refs := extractAllMatches(installText, `(?m)^GUSSET_DEFAULT_REF="([^"]*)"$`)
 	shas := extractAllMatches(installText, `(?m)^GUSSET_DEFAULT_COMMIT="([^"]*)"$`)
 	if len(shas) != 1 || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(shas[0]) {
@@ -1461,9 +1513,13 @@ func (c *lintConfig) checkBakedCommit(installText string) (releaseWindow bool, o
 			vpTagged = direct
 		}
 		if vpTagged == "" {
-			fmt.Fprintf(c.stdout, "::warning::version-parity: install.sh GUSSET_DEFAULT_COMMIT %s NOT VERIFIED: tag %s exists neither here nor on origin (the release window; bake the tag's commit after tagging)\n", vpSha, vpRef)
-			fmt.Fprintf(c.stdout, "  install.sh GUSSET_DEFAULT_COMMIT: %s (NOT VERIFIED: no tag %s yet)\n", vpSha, vpRef)
-			return true, true
+			if getEnv(c.env, "GUSSET_ALLOW_RELEASE_WINDOW") == "1" && !releaseTag {
+				fmt.Fprintf(c.stdout, "::warning::version-parity: install.sh GUSSET_DEFAULT_COMMIT %s NOT VERIFIED: tag %s exists neither here nor on origin (the release window; bake the tag's commit after tagging)\n", vpSha, vpRef)
+				fmt.Fprintf(c.stdout, "  install.sh GUSSET_DEFAULT_COMMIT: %s (NOT VERIFIED: no tag %s yet)\n", vpSha, vpRef)
+				return true, true
+			}
+			fmt.Fprintf(c.stdout, "::error::version-parity: install.sh GUSSET_DEFAULT_COMMIT %s was not verified: tag %s exists neither here nor on origin (set GUSSET_ALLOW_RELEASE_WINDOW=1 only during a release-preparation PR)\n", vpSha, vpRef)
+			return false, false
 		}
 	}
 	if vpTagged != vpSha {

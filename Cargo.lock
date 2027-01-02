@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "gusset"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "libc",
  "loom",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "gusset-example"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "gusset",
  "libc",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "gusset-uniffi-macros"
-version = "0.1.0"
+version = "0.1.0-dev"
 
 [[package]]
 name = "lazy_static"
