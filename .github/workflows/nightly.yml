@@ -52,8 +52,14 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          # Same ARM64 outline-atomics workaround as `tsan` and `hammer-tsan`
+          # (rust-lang/rust#166163): -Zbuild-std instruments compiler_builtins'
+          # __aarch64_* outline atomics, causing SIGSEGV before main under
+          # sanitizers. Linking libgcc's uninstrumented copies avoids it; drop
+          # link_args once a pinned nightly carries the fix.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            link_args: -Clink-arg=-Wl,--whole-archive -Clink-arg=-lgcc -Clink-arg=-Wl,--no-whole-archive
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +124,7 @@ jobs:
       # alloc/dealloc, the completion-pipe writes, and worker thread lifecycle.
       - name: Run the Rust suite under ASan
         env:
-          RUSTFLAGS: -Zsanitizer=address
+          RUSTFLAGS: -Zsanitizer=address ${{ matrix.link_args }}
           RUSTDOCFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
         run: |
@@ -167,6 +173,7 @@ jobs:
       # literal PASS line, not the absence of SKIP: a build failure, a filtered-out
       # test and a skip all lack it.
       - name: Build the ASan release archive for the Go -asan link
+        id: build_asan_archive
         env:
           RUSTFLAGS: -Zsanitizer=address
         run: |
@@ -202,7 +209,7 @@ jobs:
       #   (AddressSanitizer: stack-overflow). All 252 Test* cases and the other
       #   19 fuzz corpus cases in ./tests/pitfalls/ pass under -asan (271 total).
       - name: Run the Go FFI suites under ASan
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build_asan_archive.outcome == 'success' }}
         env:
           ASAN_OPTIONS: detect_leaks=0
         run: |
