@@ -918,3 +918,96 @@ func TestDiscoverCgoShimTagsReportsUnreadableFile(t *testing.T) {
 		t.Fatal("no error for a missing directory")
 	}
 }
+
+func TestCigateVersionParityDevAndMissingTag(t *testing.T) {
+	const placeholderCommit = "0123456789abcdef0123456789abcdef01234567"
+
+	setupRepo := func(t *testing.T, cargoVer string, createTag bool) string {
+		t.Helper()
+		root := t.TempDir()
+		origin := t.TempDir()
+		runGit := func(dir string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		files := map[string]string{
+			"Cargo.toml":       "[workspace]\nmembers = [\"crates/x\"]\n\n[workspace.package]\nversion = \"" + cargoVer + "\"\nedition = \"2024\"\n",
+			"CHANGELOG.md":     "# Changelog\n\n## [Unreleased]\n\n## [0.0.3] - 2026-10-24\n\n- release\n",
+			"SECURITY.md":      "## Supported Versions\n\n| Version | Supported |\n| :--- | :--- |\n| `v0.0.3` | :white_check_mark: |\n| `< v0.0.3` | :x: |\n",
+			"install.sh":       "#!/usr/bin/env bash\nGUSSET_DEFAULT_REF=\"v0.0.3\"\nGUSSET_DEFAULT_COMMIT=\"" + placeholderCommit + "\"\n",
+			"docs/adoption.md": "gusset_core = { package = \"gusset\", git = \"https://github.com/bharathvbcr/gusset\", tag = \"v0.0.3\" }\n",
+		}
+		for name, body := range files {
+			p := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGit(origin, "init", "-q", "--bare")
+		runGit(root, "init", "-q")
+		runGit(root, "remote", "add", "origin", origin)
+		runGit(root, "add", "-A")
+		runGit(root, "commit", "-q", "-m", "init")
+		sha := runGit(root, "rev-parse", "HEAD")
+		if createTag {
+			runGit(root, "tag", "-a", "-m", "v0.0.3", "v0.0.3")
+		}
+		p := filepath.Join(root, "install.sh")
+		body, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(strings.Replace(string(body), placeholderCommit, sha, 1)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+
+	t.Run("dev version passes with published tag", func(t *testing.T) {
+		root := setupRepo(t, "0.1.0-dev", true)
+		var out, errBuf bytes.Buffer
+		code := run([]string{"lint", "-root", root, "version-parity"}, &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "version-parity PASS") {
+			t.Fatalf("cigate lint version-parity failed on -dev (code=%d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("dev version rejected on release tag", func(t *testing.T) {
+		root := setupRepo(t, "0.1.0-dev", true)
+		t.Setenv("GUSSET_RELEASE_TAG", "1")
+		var out, errBuf bytes.Buffer
+		code := run([]string{"lint", "-root", root, "version-parity"}, &out, &errBuf)
+		if code == 0 || !strings.Contains(out.String(), "release tag cannot use pre-release version") {
+			t.Fatalf("cigate lint accepted -dev on release tag (code=%d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("missing tag fails by default", func(t *testing.T) {
+		root := setupRepo(t, "0.1.0-dev", false)
+		var out, errBuf bytes.Buffer
+		code := run([]string{"lint", "-root", root, "version-parity"}, &out, &errBuf)
+		if code == 0 || !strings.Contains(out.String(), "version-parity FAIL") || !strings.Contains(out.String(), "GUSSET_ALLOW_RELEASE_WINDOW=1") {
+			t.Fatalf("cigate lint passed or lacked actionable error on missing tag without opt-in (code=%d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("missing tag reports NOT VERIFIED with explicit opt-in", func(t *testing.T) {
+		root := setupRepo(t, "0.1.0-dev", false)
+		t.Setenv("GUSSET_ALLOW_RELEASE_WINDOW", "1")
+		var out, errBuf bytes.Buffer
+		code := run([]string{"lint", "-root", root, "version-parity"}, &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "version-parity NOT VERIFIED (release window)") {
+			t.Fatalf("cigate lint did not report NOT VERIFIED with opt-in (code=%d):\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+		}
+	})
+}

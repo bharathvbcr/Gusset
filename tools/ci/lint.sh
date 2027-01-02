@@ -315,11 +315,12 @@ step_version_parity() {
 # tag's commit. The tag is read from this checkout, else from origin with a
 # read-only `git ls-remote` (a CI checkout has no tags). If origin cannot be
 # asked, the commit was not verified and that is a FAIL. If origin answers and
-# has no such tag, this is the release window (the release PR bumps the version
-# before the tag exists): a ::warning:: and set vp_release_window, which the
-# step turns into the NOT VERIFIED (release window) summary line without failing
-# the run. Release order: bump the version and GUSSET_DEFAULT_REF, tag, then
-# bake the tag's commit (DECISIONS.md).
+# has no such tag, that is a FAIL by default so main cannot persist in a broken
+# release window; setting GUSSET_ALLOW_RELEASE_WINDOW=1 on a release-preparation
+# PR (never on a release tag) emits a ::warning:: and sets vp_release_window,
+# which turns into the NOT VERIFIED (release window) summary line without
+# failing the run. Release order: bump the version and GUSSET_DEFAULT_REF, tag,
+# then bake the tag's commit (DECISIONS.md).
 vp_baked_commit() {
 	vp_ref=$(sed -n 's/^GUSSET_DEFAULT_REF="\([^"]*\)"$/\1/p' install.sh)
 	vp_sha=$(sed -n 's/^GUSSET_DEFAULT_COMMIT="\([^"]*\)"$/\1/p' install.sh)
@@ -338,10 +339,14 @@ vp_baked_commit() {
 		# The peeled line is the commit of an annotated tag; a lightweight tag has only the first.
 		vp_tagged=$(printf '%s\n' "$vp_remote" | awk -v r="refs/tags/$vp_ref" '$2 == r "^{}" { p = $1 } $2 == r { t = $1 } END { print (p != "" ? p : t) }')
 		if [ -z "$vp_tagged" ]; then
-			echo "::warning::version-parity: install.sh GUSSET_DEFAULT_COMMIT $vp_sha NOT VERIFIED: tag $vp_ref exists neither here nor on origin (the release window; bake the tag's commit after tagging)"
-			echo "  install.sh GUSSET_DEFAULT_COMMIT: $vp_sha (NOT VERIFIED: no tag $vp_ref yet)"
-			vp_release_window=1
-			return 0
+			if [ "${GUSSET_ALLOW_RELEASE_WINDOW:-0}" = "1" ] && [ "${vp_release_tag:-0}" -eq 0 ]; then
+				echo "::warning::version-parity: install.sh GUSSET_DEFAULT_COMMIT $vp_sha NOT VERIFIED: tag $vp_ref exists neither here nor on origin (the release window; bake the tag's commit after tagging)"
+				echo "  install.sh GUSSET_DEFAULT_COMMIT: $vp_sha (NOT VERIFIED: no tag $vp_ref yet)"
+				vp_release_window=1
+				return 0
+			fi
+			echo "::error::version-parity: install.sh GUSSET_DEFAULT_COMMIT $vp_sha was not verified: tag $vp_ref exists neither here nor on origin (set GUSSET_ALLOW_RELEASE_WINDOW=1 only during a release-preparation PR)"
+			return 1
 		fi
 	fi
 	if [ "$vp_tagged" != "$vp_sha" ]; then

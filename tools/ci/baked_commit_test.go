@@ -101,14 +101,45 @@ func TestVersionParityHoldsBakedCommitToTheTag(t *testing.T) {
 	}
 }
 
-// Neither here nor on origin: origin answered and has no such tag, which is the
-// release window. The run still exits 0 (DECISIONS.md 2026-11-06), but the
-// summary must not call it a PASS: it says NOT VERIFIED (release window), and
-// the closing line says no step failed yet one is not verified.
-func TestVersionParityReportsNotVerifiedInTheReleaseWindow(t *testing.T) {
+// Neither here nor on origin: by default a missing tag must fail
+// version-parity so main cannot silently persist in a broken release window.
+func TestVersionParityFailsOnMissingTagByDefault(t *testing.T) {
 	out, err := lintWith(t, versionTree(), nil, tagFixture(t, tagNowhere, false, "", false), "version-parity")
+	if err == nil || !strings.Contains(out, "version-parity FAIL") {
+		t.Fatalf("a missing tag passed version-parity without explicit release-window opt-in: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "::error::version-parity: install.sh GUSSET_DEFAULT_COMMIT") || !strings.Contains(out, "GUSSET_ALLOW_RELEASE_WINDOW=1") {
+		t.Errorf("failure output lacks actionable error:\n%s", out)
+	}
+	if strings.Contains(out, "version-parity NOT VERIFIED (release window)") {
+		t.Errorf("default missing-tag failure was summarised as NOT VERIFIED:\n%s", out)
+	}
+}
+
+// Even with GUSSET_ALLOW_RELEASE_WINDOW=1, a release-tag run must never accept
+// a missing tag.
+func TestVersionParityRejectsReleaseWindowOnReleaseTag(t *testing.T) {
+	out, err := lintWith(
+		t,
+		versionTree(),
+		[]string{"GUSSET_ALLOW_RELEASE_WINDOW=1", "GUSSET_RELEASE_TAG=1"},
+		tagFixture(t, tagNowhere, false, "", false),
+		"version-parity",
+	)
+	if err == nil || !strings.Contains(out, "version-parity FAIL") {
+		t.Fatalf("missing tag passed on a release tag with GUSSET_ALLOW_RELEASE_WINDOW=1: %v\n%s", err, out)
+	}
+}
+
+// Neither here nor on origin: when explicitly opted in for a release-preparation
+// PR (GUSSET_ALLOW_RELEASE_WINDOW=1), origin answering with no such tag is the
+// release window. The run exits 0 (DECISIONS.md 2026-11-06), but the summary
+// must not call it a PASS: it says NOT VERIFIED (release window), and the
+// closing line says no step failed yet one is not verified.
+func TestVersionParityReportsNotVerifiedInTheReleaseWindow(t *testing.T) {
+	out, err := lintWith(t, versionTree(), []string{"GUSSET_ALLOW_RELEASE_WINDOW=1"}, tagFixture(t, tagNowhere, false, "", false), "version-parity")
 	if err != nil {
-		t.Fatalf("the release window must not fail the run: %v\n%s", err, out)
+		t.Fatalf("the explicit release window must not fail the run: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "version-parity NOT VERIFIED (release window)") {
 		t.Errorf("the summary lacks the NOT VERIFIED status:\n%s", out)
@@ -127,7 +158,7 @@ func TestVersionParityReportsNotVerifiedInTheReleaseWindow(t *testing.T) {
 func TestVersionParityNotVerifiedDoesNotHideAMismatch(t *testing.T) {
 	files := versionTree()
 	files["SECURITY.md"] = strings.ReplaceAll(files["SECURITY.md"], "1.2.3", "1.2.2")
-	out, err := lintWith(t, files, nil, tagFixture(t, tagNowhere, false, "", false), "version-parity")
+	out, err := lintWith(t, files, []string{"GUSSET_ALLOW_RELEASE_WINDOW=1"}, tagFixture(t, tagNowhere, false, "", false), "version-parity")
 	if err == nil || !strings.Contains(out, "version-parity FAIL") {
 		t.Errorf("a mismatch next to an unverified commit did not fail:\n%v\n%s", err, out)
 	}
