@@ -9,6 +9,8 @@
 //! between `close` and `fcntl(F_GETFD)` and failed it on a correct close
 //! (gusset #271, Forge runner, 2026-12-20).
 
+#![cfg(unix)]
+
 use gusset::pool::{Handle, MAX_POOL_SIZE};
 
 mod common;

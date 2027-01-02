@@ -105,9 +105,7 @@ fn assert_bomb_completes(kind: u8) {
 
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the read end of the pipe created by `make_pipe()` in this test.
-    unsafe {
-        libc::close(r);
-    }
+    common::close_pipe_end(r);
 }
 
 #[test]
@@ -149,9 +147,7 @@ fn panicking_payload_destructor_does_not_kill_the_worker() {
     );
     assert!(ov_handle.close().is_ok());
     // SAFETY: `r_ov` is the read end of the pipe created by `make_pipe()` in this test.
-    unsafe {
-        libc::close(r_ov);
-    }
+    common::close_pipe_end(r_ov);
 
     // A healthy handle on the same process still round-trips: containment must not
     // have wedged any process-global state (hook, location list, log ring).
@@ -171,9 +167,7 @@ fn panicking_payload_destructor_does_not_kill_the_worker() {
     }
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the read end of the pipe created by `make_pipe()` in this test.
-    unsafe {
-        libc::close(r);
-    }
+    common::close_pipe_end(r);
 }
 
 #[test]

@@ -36,16 +36,16 @@ fn check(what: &str, delta: isize, want: usize) {
     );
 }
 
+#[path = "../../../tests/rust/common/mod.rs"]
+mod common;
+
 #[test]
 fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
-    let mut fds = [0i32; 2];
-    // SAFETY: `fds` is a valid writable 2-element `i32` array for `pipe(2)`.
-    let pipe_rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    assert_eq!(pipe_rc, 0);
+    let (r, w) = common::make_pipe();
     let mut handle: *mut Handle = ptr::null_mut();
-    // SAFETY: `fds[1]` is a valid pipe write fd, `&mut handle` is writable, and
+    // SAFETY: `w` is a valid pipe write handle, `&mut handle` is writable, and
     // null status is permitted.
-    let open_code = unsafe { gusset_handle_open(1, fds[1] as usize, &mut handle, ptr::null_mut()) };
+    let open_code = unsafe { gusset_handle_open(1, w as usize, &mut handle, ptr::null_mut()) };
     assert_eq!(open_code, FFI_OK);
 
     let before = live();
@@ -66,6 +66,5 @@ fn a_go_visible_buffer_is_counted_once_under_a_counting_global_allocator() {
     // SAFETY: `handle` was opened by `gusset_handle_open` and is closed once here.
     let close_code = unsafe { gusset_handle_close(handle, ptr::null_mut()) };
     assert_eq!(close_code, FFI_OK);
-    // SAFETY: `fds[0]` is the test-owned pipe read end closed once here.
-    unsafe { libc::close(fds[0]) };
+    common::close_pipe_end(r);
 }

@@ -19,7 +19,7 @@ mod on {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::common::{Must, make_pipe, read_ticket};
+    use super::common::{self, Must, make_pipe, read_ticket};
 
     fn live() -> usize {
         get_alloc_stats().live_bytes
@@ -76,7 +76,7 @@ mod on {
         v
     }
 
-    fn run(h: &Handle, fd: i32, opcode: u32, inp: &[u8]) -> JobResult {
+    fn run(h: &Handle, fd: common::PipeHandle, opcode: u32, inp: &[u8]) -> JobResult {
         let t = h.submit(header(opcode), inp, 0).must("submit");
         assert_eq!(read_ticket(fd), t);
         h.take(t).must("take")
@@ -182,7 +182,7 @@ mod on {
         assert_eq!(live(), base.live_bytes);
     }
 
-    fn zero_copy_adoption(h: &Handle, fd: i32) {
+    fn zero_copy_adoption(h: &Handle, fd: common::PipeHandle) {
         let base = live();
 
         for &(len, seed) in &[
@@ -249,7 +249,7 @@ mod on {
     /// Many threads submitting allocator-backed jobs concurrently while other
     /// threads churn BufferAlloc and Counting<System> vectors directly. Every
     /// result is checked byte for byte and every byte is accounted for at the end.
-    fn stress(h: &Arc<Handle>, fd: i32) {
+    fn stress(h: &Arc<Handle>, fd: common::PipeHandle) {
         let base = live();
         const SUBMITTERS: usize = 8;
         const PER: usize = 64;
@@ -351,7 +351,7 @@ mod on {
         h.close().must("close");
         drop(h);
         // SAFETY: `r` is the test-owned pipe read end closed once here.
-        unsafe { libc::close(r) };
+        common::close_pipe_end(r);
         assert_eq!(live(), base, "outputs of a closed handle must be freed");
     }
 
@@ -369,7 +369,7 @@ mod on {
         h.close().must("close");
         drop(h);
         // SAFETY: `r` is the test-owned pipe read end closed once here.
-        unsafe { libc::close(r) };
+        common::close_pipe_end(r);
 
         adoption_after_close();
     }

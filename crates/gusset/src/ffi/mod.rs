@@ -636,12 +636,15 @@ pub unsafe extern "C" fn gusset_handle_open(
     // `out_handle` was checked non-null and is valid for writing a `*mut Handle`.
     let res = unsafe {
         ffi_guard_code(status, || {
+            #[cfg(unix)]
             let pipe_write_fd = i32::try_from(wake_handle).map_err(|_| FfiError {
                 code: FFI_BAD_ARG,
                 ..FfiError::from(format!(
                     "wake_handle {wake_handle:#x} is not a file descriptor: it exceeds INT32_MAX"
                 ))
             })?;
+            #[cfg(windows)]
+            let pipe_write_fd = wake_handle;
             let handle = Handle::open_classified(pool_size, pipe_write_fd)?;
             let raw = Arc::into_raw(handle) as *mut Handle;
             ptr::write(out_handle, raw);
@@ -1550,7 +1553,7 @@ mod fault {
 /// `gusset_buf_alloc` entered Rust again. A C host (and Go's `NewBuffer`,
 /// `Cancel` and `BufFree`, which do not latch on `ErrPanic`) had nothing
 /// else telling it to stop.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod export_panic_poisons_tests {
     use super::*;
 
@@ -1751,7 +1754,7 @@ mod export_panic_poisons_tests {
 /// directly.
 ///
 /// Every refusal outside that list keeps `FFI_ERR`, and the last test says so.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod argument_refusal_tests {
     use super::*;
     use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
@@ -2192,7 +2195,7 @@ mod lifecycle_panic_tests {
 /// - empty result encoding (`out_buf_id == 0`, `out_ptr == NULL`, `out_len == 0`);
 /// - C-host compatibility when the flag is omitted (never reads `*out_ptr`/`*out_len`);
 /// - promoted `JobResult::Buffer` (> 4096 B) still returns `TAKE_OWNED_FLAG`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod take_copy_out_tests {
     use super::*;
     use crate::header::{GUSSET_FLAG_DIAGNOSTIC_ENGINE, GUSSET_FLAG_TAKE_COPY_OUT};

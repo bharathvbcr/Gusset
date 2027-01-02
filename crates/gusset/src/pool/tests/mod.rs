@@ -3,12 +3,12 @@
 //! here; `respawn_and_failed_open_release_threads_and_mappings` re-executes
 //! itself as `pool::tests::...`, so it stays at this level too.
 
-#[cfg(not(loom))]
+#[cfg(all(not(loom), unix))]
 mod completion;
-#[cfg(not(loom))]
+#[cfg(all(not(loom), unix))]
 mod engine;
 mod respawn;
-#[cfg(not(loom))]
+#[cfg(all(not(loom), unix))]
 mod submit;
 pub(super) use respawn::{
     DELAY_AFTER_EXIT, DELAY_BEFORE_CLEAR, DELAY_BEFORE_REMOVE, FAILING_WORKER_MS, injected_delay,
@@ -22,7 +22,10 @@ use crate::header::GUSSET_FLAG_DIAGNOSTIC_ENGINE;
 // outside this crate's `src`.
 #[path = "../../../../../tests/rust/common/mod.rs"]
 mod common;
-use common::{Must, make_pipe, read_ticket, still_the_same_pipe};
+use common::{
+    Must, PipeHandle, close_pipe_end, completion_ready_within, make_pipe, read_ticket,
+    still_the_same_pipe,
+};
 
 /// Number of further worker spawns to allow before failing, or -1 to disable.
 ///
@@ -48,6 +51,7 @@ static INJECT_LOCK: Mutex<()> = Mutex::new(());
 /// `cargo test` runs this module's tests in parallel, and the registry is
 /// one map for the process. A test that calls `clear_engine_handlers`
 /// would otherwise delete an opcode another test is still dispatching.
+#[cfg(unix)]
 static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn arm_spawn_failure(after: i64) {
@@ -110,11 +114,8 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
     );
     assert_fd_flags_untouched(w, "an open that failed spawning its workers");
 
-    // SAFETY: both descriptors are still owned by this test.
-    unsafe {
-        libc::close(w);
-        libc::close(r);
-    }
+    close_pipe_end(w);
+    close_pipe_end(r);
 }
 
 /// The completion descriptor is closed by exactly one `close(2)`, however many
@@ -122,7 +123,7 @@ fn failed_open_leaves_the_completion_fd_with_the_caller() {
 /// than observed: a second close of one number is invisible (EBADF), or closes
 /// another thread's file once the number is reused, which no deterministic
 /// test can arrange.
-#[cfg(not(loom))]
+#[cfg(all(not(loom), unix))]
 #[test]
 fn the_completion_descriptor_is_closed_by_exactly_one_close() {
     let (r, w) = make_pipe();
@@ -188,17 +189,14 @@ fn a_second_release_cannot_close_the_descriptor_it_gave_up() {
          must swap the number out for -1, not read it"
     );
 
-    // SAFETY: `w` was never closed by the handle, so this test still owns it,
-    // as it does the read end.
-    unsafe {
-        libc::close(w);
-        libc::close(r);
-    }
+    close_pipe_end(w);
+    close_pipe_end(r);
 }
 
 /// Fails if `fd` carries O_NONBLOCK, or (on Darwin) F_SETNOSIGPIPE: the two
 /// flags `open` sets on a descriptor it takes ownership of.
-fn assert_fd_flags_untouched(fd: i32, what: &str) {
+#[cfg(unix)]
+fn assert_fd_flags_untouched(fd: PipeHandle, what: &str) {
     // SAFETY: F_GETFL on a descriptor the caller owns reads its status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     assert!(flags >= 0, "F_GETFL failed on the caller's descriptor");
@@ -220,6 +218,9 @@ fn assert_fd_flags_untouched(fd: i32, what: &str) {
         );
     }
 }
+
+#[cfg(windows)]
+fn assert_fd_flags_untouched(_fd: PipeHandle, _what: &str) {}
 
 /// An `open` refused for its arguments leaves the caller's descriptor as it
 /// was handed in.
@@ -244,11 +245,8 @@ fn refused_open_does_not_mutate_the_callers_descriptor() {
         "a refused open closed the caller's descriptor"
     );
 
-    // SAFETY: both descriptors are still owned by this test.
-    unsafe {
-        libc::close(w);
-        libc::close(r);
-    }
+    close_pipe_end(w);
+    close_pipe_end(r);
 }
 
 /// A worker's stack is 8 MiB because Gusset asked for it (I5, R8).
@@ -278,21 +276,7 @@ fn worker_stack_is_explicitly_sized_not_inherited() {
     };
 
     // Drain the completion ticket so the worker never blocks writing it.
-    let mut buf = [0u8; 8];
-    let mut got = 0usize;
-    while got < buf.len() {
-        // SAFETY: reading into a valid stack buffer from the pipe's read end.
-        let n = unsafe {
-            libc::read(
-                r,
-                buf.as_mut_ptr().add(got) as *mut libc::c_void,
-                buf.len() - got,
-            )
-        };
-        assert!(n > 0, "completion pipe read failed");
-        got += n as usize;
-    }
-    assert_eq!(u64::from_ne_bytes(buf), ticket);
+    assert_eq!(read_ticket(r), ticket);
 
     let result = match handle.take(ticket) {
         Ok(r) => r,
@@ -322,10 +306,7 @@ fn worker_stack_is_explicitly_sized_not_inherited() {
     );
 
     handle.close().must("close");
-    // SAFETY: the read end is still owned by this test; close() took the write end.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }
 
 /// The thread whose `Handle::open` sizes the pipe for bare tickets only,
@@ -338,18 +319,6 @@ pub(super) fn force_ticket_only() -> bool {
     *lock_recover(&FORCE_TICKET_ONLY) == Some(std::thread::current().id())
 }
 
-/// True once the pipe has a completion to read, within `ms`.
-fn completion_ready_within(read_fd: i32, ms: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: read_fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd on the stack.
-    let n = unsafe { libc::poll(&mut pfd, 1, ms) };
-    n == 1 && pfd.revents & libc::POLLIN != 0
-}
-
 /// Trace id that makes the worker running the unit exit after completing
 /// it. Compiled only under `cfg(test)`, like the spawn injection.
 pub(super) const KILL_TRACE: [u8; 16] = *b"gusset:kill-unit";
@@ -360,7 +329,7 @@ pub(super) const KILL_TRACE: [u8; 16] = *b"gusset:kill-unit";
 /// The jobs sleep 20 ms, so every submit lands before the first death:
 /// a submit after a death would reap and respawn it, and the exits
 /// counted here would no longer be the ones this call caused.
-fn kill_workers(handle: &Handle, read_fd: i32, n: usize) {
+fn kill_workers(handle: &Handle, read_fd: PipeHandle, n: usize) {
     let header = CallHeader {
         trace_id: KILL_TRACE,
         flags: GUSSET_FLAG_DIAGNOSTIC_ENGINE,
@@ -469,10 +438,7 @@ fn failed_respawn_is_retried_by_the_next_submit() {
         );
 
         handle.close().must("close");
-        // SAFETY: the read end is still owned by this test.
-        unsafe {
-            libc::close(r);
-        }
+        close_pipe_end(r);
     }
 }
 
@@ -639,32 +605,36 @@ fn open_refuses_a_descriptor_that_is_not_a_pipe_write_end() {
     let (r, w) = make_pipe();
     let res = Handle::open(1, r);
     assert!(res.is_err(), "the read end of a pipe was accepted");
-    // SAFETY: both ends are still this test's.
-    unsafe {
-        libc::close(r);
-        libc::close(w);
-    }
+    close_pipe_end(r);
+    close_pipe_end(w);
 
     // A regular file opened for writing: open, writable, not a pipe.
     let path = std::env::temp_dir().join(format!("gusset-fdkind-{}", std::process::id()));
     let scratch = std::fs::File::create(&path).must("create a scratch file");
-    let res = Handle::open(1, std::os::fd::AsRawFd::as_raw_fd(&scratch));
+    #[cfg(unix)]
+    let raw_file = std::os::fd::AsRawFd::as_raw_fd(&scratch);
+    #[cfg(windows)]
+    let raw_file = std::os::windows::io::AsRawHandle::as_raw_handle(&scratch) as usize;
+    let res = Handle::open(1, raw_file);
     drop(scratch);
     let _ = std::fs::remove_file(&path);
     assert!(res.is_err(), "a regular file was accepted");
 
     // A socket: writable, but not the pipe the reader polls.
-    let mut sv = [0i32; 2];
-    // SAFETY: sv is a valid two-element array.
-    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
-    assert_eq!(rc, 0);
-    let res = Handle::open(1, sv[0]);
-    // SAFETY: both ends are this test's.
-    unsafe {
-        libc::close(sv[0]);
-        libc::close(sv[1]);
+    #[cfg(unix)]
+    {
+        let mut sv = [0i32; 2];
+        // SAFETY: sv is a valid two-element array.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let res = Handle::open(1, sv[0]);
+        // SAFETY: both ends are this test's.
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+        assert!(res.is_err(), "a socket was accepted");
     }
-    assert!(res.is_err(), "a socket was accepted");
 }
 
 /// Trace id that makes the worker panic after the engine returned, in the
@@ -712,10 +682,7 @@ fn a_panic_in_complete_publishes_fallback_panic_completion() {
         std::thread::yield_now();
     }
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }
 
 /// I2/I4: a panic inside `deliver` before publication (caught only by the
@@ -748,10 +715,7 @@ fn a_pre_complete_outer_guard_panic_publishes_fallback_panic_completion() {
         std::thread::yield_now();
     }
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }
 
 /// I2: a panic in `deliver` that no inner guard covers is caught by the loop's
@@ -784,10 +748,7 @@ fn an_outer_guard_panic_poisons_the_handle_and_releases_the_unit() {
         "an unexplained worker fault must poison"
     );
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }
 
 /// Whether the next worker spawned by the arming thread must behave as if its
@@ -817,6 +778,7 @@ struct BeforeCancelFlagsHook {
 
 static BEFORE_CANCEL_FLAGS_HOOK: Mutex<Option<BeforeCancelFlagsHook>> = Mutex::new(None);
 
+#[cfg(unix)]
 fn arm_before_cancel_flags_hook(
     reached: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
@@ -880,10 +842,7 @@ fn a_panic_after_the_engine_still_completes_the_ticket() {
         std::thread::yield_now();
     }
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }
 
 /// I5/R8: a worker that cannot install its sigaltstack is a refused open and
@@ -942,8 +901,5 @@ fn a_worker_without_sigaltstack_is_refused() {
     assert!(completion_ready_within(r, 5_000));
     assert_eq!(read_ticket(r), t);
     handle.close().must("close");
-    // SAFETY: the read end is still this test's.
-    unsafe {
-        libc::close(r);
-    }
+    close_pipe_end(r);
 }

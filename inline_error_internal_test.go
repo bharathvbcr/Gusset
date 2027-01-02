@@ -124,7 +124,7 @@ func TestInlineError_HostWithoutFlagGetsBareTicketAndDomainCode(t *testing.T) {
 	r := os.NewFile(uintptr(fds[0]), "pipe-r")
 	defer r.Close()
 
-	handle, err := ffi.HandleOpen(1, fds[1])
+	handle, err := ffi.HandleOpen(1, uintptr(fds[1]))
 	if err != nil {
 		_ = syscall.Close(fds[1])
 		t.Fatalf("ffi.HandleOpen: %v", err)

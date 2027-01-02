@@ -40,7 +40,7 @@ use lifecycle::LIVE_HANDLES;
 use queue::{JobQueue, PushError, QueueSender};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use sys::RawBuffer;
@@ -307,7 +307,7 @@ pub struct Handle {
     /// it back with a swap. A handle that fails to open therefore never closes a
     /// descriptor the caller is still responsible for, and no descriptor is closed
     /// twice — which would otherwise shut an unrelated file that reused the number.
-    pipe_write_fd: AtomicI32,
+    pipe_write_fd: sys::AtomicWakeHandle,
     pipe_write_lock: Mutex<()>,
     poisoned: AtomicBool,
     closed: AtomicBool,
@@ -474,16 +474,16 @@ impl Handle {
     /// saved flags fails too, `O_NONBLOCK` stays set, and the error names both
     /// failures (`sys::set_nonblocking`). On success Gusset owns it and has made
     /// it non-blocking (and NOSIGPIPE on Darwin).
-    pub fn open(pool_size: u32, pipe_write_fd: i32) -> Result<Arc<Self>, String> {
+    pub fn open(pool_size: u32, pipe_write_fd: sys::WakeHandle) -> Result<Arc<Self>, String> {
         Self::open_classified(pool_size, pipe_write_fd).map_err(PoolError::into_message)
     }
 
     /// [`Handle::open`] with the refusal classified: a pool size over the
-    /// ceiling, a negative descriptor and a descriptor that is not the write
+    /// ceiling, an invalid wake handle and a handle that is not the write
     /// end of a pipe are [`PoolError::BadArg`].
     pub(crate) fn open_classified(
         pool_size: u32,
-        pipe_write_fd: i32,
+        pipe_write_fd: sys::WakeHandle,
     ) -> Result<Arc<Self>, PoolError> {
         install_panic_hook();
 
@@ -500,9 +500,9 @@ impl Handle {
         // as it was handed in: set_nonblocking used to run first, and an open
         // refused for its pool size still left the caller's pipe O_NONBLOCK
         // (and NOSIGPIPE on Darwin).
-        if pipe_write_fd < 0 {
+        if !sys::is_valid_wake_handle(pipe_write_fd) {
             return Err(PoolError::BadArg(
-                "pipe_write_fd must be non-negative".to_string(),
+                "pipe_write_fd must be a valid handle".to_string(),
             ));
         }
         if pool_size > MAX_POOL_SIZE {
@@ -551,7 +551,7 @@ impl Handle {
             id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             pool_size,
             // Not owned yet: published below, only once the pool is fully up.
-            pipe_write_fd: AtomicI32::new(-1),
+            pipe_write_fd: sys::AtomicWakeHandle::new(sys::INVALID_WAKE_HANDLE),
             pipe_write_lock: Mutex::new(()),
             poisoned: AtomicBool::new(false),
             closed: AtomicBool::new(false),

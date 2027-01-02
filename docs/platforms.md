@@ -2,13 +2,13 @@
 
 [Documentation Hub](README.md) · [Why Gusset is Needed](why.md) · [Adoption Guide](adoption.md)
 
-Gusset supports **linux-gnu, linux-musl and macOS**. `crates/gusset/src/lib.rs`
-fails the build with a named error on any other target, including Windows,
-WebAssembly/WASI, and other unix systems, rather than letting it fail deep
+Gusset supports **linux-gnu, linux-musl, macOS, and Windows**. `crates/gusset/src/lib.rs`
+fails the build with a named error on any other target, including
+WebAssembly/WASI and other unix systems, rather than letting it fail deep
 inside `pool::sys` with a pile of missing `libc` symbols. cgo is required: a Go
-build with `CGO_ENABLED=0` or any `GOOS` other than `linux` and `darwin`
-(including `windows`, `wasip1`, and other unix targets such as `freebsd`) fails
-with `gusset requires cgo on a unix target`.
+build with `CGO_ENABLED=0` or any `GOOS` other than `linux`, `darwin`, and
+`windows` (including `wasip1` and other unix targets such as `freebsd`) fails
+with `gusset requires cgo on a supported target (linux, darwin, windows)`.
 
 This page exists because the CI matrix used to list a `cross` job covering
 `windows/amd64-gnu`, and no such job existed. A documented Windows leg that never
@@ -25,7 +25,7 @@ completion path works there.
 | `aarch64-unknown-linux-gnu` | supported | `unit` and `r14` on a native arm64 runner (runtime); `cross` (compile) |
 | `x86_64-unknown-linux-musl` | supported | `musl` (`TestPitfall_DeepRecursionOnWorkerStack`, `TestPitfall_ThreadCapBoundedSoak`, `./tests/panic_zoo/...`, `TestPitfall_HandlePoisoning`, `worker_stack_is_explicitly_sized_not_inherited`, `rust_unwind_reclaim`), `r14-musl` (`./tools/gussetseal`, `bench/r14/run.sh`), `musl-beta` (Rust 1.102 `static-pie` default and `-C target-feature=-crt-static`) on `ubuntu-latest` (runtime); `cross` (compile) |
 | `aarch64-unknown-linux-musl` | supported | `musl`, `r14-musl`, `musl-beta` (same suites as `x86_64-unknown-linux-musl`) on native `ubuntu-24.04-arm` (runtime); `cross` (compile) |
-| `*-pc-windows-*` | **not supported** | Rust and Go builds fail with a named error (`cross`) |
+| `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` | supported | `windows` (`unit`, `./tests/panic_zoo/...`, `TestPitfall_HandlePoisoning`, `TestPitfall_DeepRecursionOnWorkerStack`, `worker_stack_is_explicitly_sized_not_inherited`) on `windows-latest` (runtime); `cross` (compile) |
 | other unix (FreeBSD, OpenBSD, illumos, …) | **not supported** | Rust and Go builds fail with the named error (`cross`) |
 | `wasm32-unknown-unknown`, `wasm32-wasip1` | **not supported** | Rust build fails with the named error (`cross`) |
 | `GOOS=wasip1 GOARCH=wasm` | **not supported** | Go build fails with the named error (`cross`) |
@@ -103,48 +103,11 @@ The `musl-beta` CI matrix job verifies both linkage modes on `ubuntu-latest` (`x
 A worker that ends up with less stack than requested logs it rather than degrading
 silently, the same way a failed `sigaltstack` does.
 
-## What a Windows port would have to add
+## Windows ABI v3 runtime contract
 
-Not a roadmap — a statement of scope, so the cost is visible rather than assumed:
+Windows support uses ABI v3 (`uintptr_t wake_handle` in `gusset_handle_open`) with native Win32 primitives that preserve Gusset's I4 and I5 invariants:
 
-```mermaid
-flowchart TD
-    subgraph UnixContract ["Unix Architectural Contract (Supported)"]
-        UPipe["Completion ring + POSIX pipe doorbell\nReader parks on os.Pipe; worker writes a wake token"]
-        USig["sigaltstack (at least 64 KiB per worker)\nGo's handler can run; a stack overflow is still fatal"]
-        UStack["pthread_attr_setstacksize\nExplicit 8 MiB worker stack; pthread_getattr_np check"]
-        UFd["int32 File Descriptor\nPassed directly to gusset_handle_open"]
-    end
-
-    subgraph WindowsGaps ["Windows Gaps & Port Prerequisites (Not Supported)"]
-        WPipe["IOCP / Win32 Event Objects\nRequires non-blocking Go runtime poll integration"]
-        WSig["Vectored Exception Handling (VEH)\nRequires guard-page stack expansion shims"]
-        WStack["GetCurrentThreadStackLimits\nWin32 thread attribute management"]
-        WFd["Pointer-Sized HANDLE\nABI breaking change (requires ABI v3 layout)"]
-    end
-
-    UPipe -. "Requires rewrite" .-> WPipe
-    USig -. "Requires rewrite" .-> WSig
-    UStack -. "Requires rewrite" .-> WStack
-    UFd -. "Requires rewrite" .-> WFd
-```
-
-- **Completion signalling.** Steady-state completions are published into a
-  Rust-owned ring that Go polls. Parking still uses a POSIX pipe: the reader
-  blocks in the netpoller, and a worker writes one wake token. Windows needs an
-  IOCP or event-object equivalent that Go's runtime can wait on without pinning
-  an OS thread, which is the property I4 depends on. The ring does not remove
-  that wait.
-- **Signal protection.** I5 installs a guard-paged `sigaltstack` of at least
-  64 KiB per worker, larger when `AT_MINSIGSTKSZ` requires it, so Go's handler
-  can run on a Rust thread. A stack overflow is still fatal. Windows has no
-  `sigaltstack`; the equivalent is a vectored exception handler plus a guard
-  page, with different semantics.
-- **Stack accounting.** `current_thread_stack_size` uses
-  `pthread_get_stacksize_np` on darwin and `pthread_getattr_np` on glibc/musl.
-  Windows would need `GetCurrentThreadStackLimits`.
-- **Descriptor ownership.** `gusset_handle_open` takes an `int32` fd. Windows
-  handles are pointer-sized, so this would be an ABI break — a new ABI version,
-  not an additive change.
-
-Until those exist, the build failing with a named error is the correct behaviour.
+- **Completion signalling (I4).** Steady-state completions are published into the Rust-owned shared-memory ring. Parking uses an overlapped Win32 named pipe (`CreateNamedPipeW` with `PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE`) wrapped in `os.NewFile`, which registers with Go's IOCP netpoller so the reader parks with zero pinned OS threads. Rust owns the client write `HANDLE`, sets `PIPE_NOWAIT` via `SetNamedPipeHandleState`, writes wake tokens with `WriteFile`, and releases ownership via `CloseHandle`.
+- **Exception and stack guard protection (I5).** Each Windows worker installs a process-wide Vectored Exception Handler (`AddVectoredExceptionHandler`) and reserves a 64 KiB guard-page margin (`SetThreadStackGuarantee`) so exception dispatch can run cleanly when a guard page is hit.
+- **Stack accounting (I5/R8).** `pool::sys::current_thread_stack_size` reads the worker's reserved stack bounds via `GetCurrentThreadStackLimits`, verified by `worker_stack_is_explicitly_sized_not_inherited` and `TestPitfall_DeepRecursionOnWorkerStack` in the `windows` CI job.
+- **Descriptor ownership.** `gusset_handle_open` accepts a pointer-sized `uintptr_t` (`HANDLE` on Windows, `int32` fd on Unix) and transfers ownership atomically on success.

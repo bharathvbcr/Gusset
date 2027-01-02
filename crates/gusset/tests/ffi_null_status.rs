@@ -38,7 +38,7 @@ fn both(call: impl Fn(*mut FfiStatus) -> i32) -> (i32, i32) {
 
 struct Open {
     handle: *mut Handle,
-    read_fd: i32,
+    read_fd: common::PipeHandle,
 }
 
 fn open(pool: u32) -> Open {
@@ -60,7 +60,7 @@ fn close(o: Open) {
     let code = unsafe { gusset_handle_close(o.handle, ptr::null_mut()) };
     assert_eq!(code, FFI_OK);
     // SAFETY: `o.read_fd` is the test-owned pipe read end closed once here.
-    unsafe { libc::close(o.read_fd) };
+    common::close_pipe_end(o.read_fd);
 }
 
 fn submit(o: &Open, input: &[u8]) -> u64 {

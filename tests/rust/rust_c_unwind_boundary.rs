@@ -102,9 +102,7 @@ fn c_unwind_rust_panic_is_contained_by_worker() {
 
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the test-owned pipe read end closed once here.
-    unsafe {
-        libc::close(r);
-    }
+    common::close_pipe_end(r);
 
     // A fresh handle in the same process remains healthy and serves work normally.
     let (r2, w2) = make_pipe();
@@ -127,7 +125,5 @@ fn c_unwind_rust_panic_is_contained_by_worker() {
     assert!(!fresh.is_poisoned(), "fresh handle must not be poisoned");
     assert!(fresh.close().is_ok());
     // SAFETY: `r2` is the test-owned pipe read end closed once here.
-    unsafe {
-        libc::close(r2);
-    }
+    common::close_pipe_end(r2);
 }

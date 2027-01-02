@@ -261,7 +261,7 @@ func TestDrainPipe_FailsClosedOnInvalidRing(t *testing.T) {
 	_ = w.Close()
 	_ = syscall.SetNonblock(wfd, true)
 
-	h, err := ffi.HandleOpen(1, wfd)
+	h, err := ffi.HandleOpen(1, uintptr(wfd))
 	if err != nil {
 		_ = r.Close()
 		_ = syscall.Close(wfd)

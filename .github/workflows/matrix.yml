@@ -201,6 +201,58 @@ jobs:
         if: success() || failure()
         run: sh bench/record_test.sh
 
+  windows:
+    name: Unit & Pitfalls (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (windows-gnu)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.101.0-x86_64-pc-windows-gnu'
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Clippy on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p gusset --all-targets -- -D warnings
+
+      - name: Build Rust static library
+        shell: bash
+        run: cargo build --locked --release -p gusset
+
+      - name: Generate Go archive hash
+        shell: bash
+        run: go generate ./internal/ffi
+
+      - name: Run Rust worker stack verification (I5/R8)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./tools/ci/cigate test-filtered -- cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited
+
+      - name: Run Go unit, panic zoo, handle poisoning, and deep recursion tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -v -timeout 10m ./tests/panic_zoo/...
+          go run ./tools/ci/cigate test-filtered \
+            -require-pass '^TestPitfall_HandlePoisoning$' \
+            -require-pass '^TestPitfall_DeepRecursionOnWorkerStack$' \
+            -- go test -v -count=1 -run 'TestPitfall_HandlePoisoning|TestPitfall_DeepRecursionOnWorkerStack' -timeout 10m ./tests/pitfalls/
+          go test -v -timeout 10m . ./internal/ffi
+
   # go.mod declares Go 1.27.5 (DECISIONS, 2026-12-19). Every setup-go step
   # names that exact patch, so this lane and the others run the same release
   # today; what this one adds is GOTOOLCHAIN=local, which fails if go.mod's
@@ -1060,13 +1112,13 @@ jobs:
             x86_64-unknown-linux-musl,
             aarch64-unknown-linux-musl,
             x86_64-apple-darwin,
-            aarch64-apple-darwin
+            aarch64-apple-darwin,
+            x86_64-pc-windows-gnu,
+            x86_64-pc-windows-msvc
 
-      # The matrix used to name a cross job covering windows/amd64-gnu that did
-      # not exist. Gusset is unix-only by construction — POSIX pipe, sigaltstack,
-      # pthread stack accounting — so the honest gate is to compile the platforms
-      # that are actually supported and to assert the build *fails* on the ones
-      # that are not. See docs/platforms.md.
+      # Compile every supported target (Linux gnu/musl, macOS, Windows gnu/msvc)
+      # and assert unsupported targets (other Unix, WebAssembly/WASI) fail with
+      # the declared named error. See docs/platforms.md.
       - name: Compile every supported target
         run: make cross
 
@@ -1085,21 +1137,6 @@ jobs:
           rm -f err.txt
           echo "panic=abort profile override correctly refused with R2 error"
 
-      - name: Windows must fail with a named error, not a symbol cascade
-        run: |
-          set -euo pipefail
-          rustup target add x86_64-pc-windows-msvc
-          if cargo check --locked -p gusset --target x86_64-pc-windows-msvc 2>err.txt; then
-            echo "::error::a Windows build succeeded; docs/platforms.md says it cannot"
-            exit 1
-          fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
-            echo "::error::Windows build failed, but not with the declared platform error"
-            cat err.txt
-            exit 1
-          fi
-          echo "Windows correctly refused with the declared error"
-
       # FreeBSD, OpenBSD and illumos are unix, so cfg(not(unix)) did not fire
       # and pool::sys failed with E0425 on pthread_getattr_np. A green step
       # that did not see the named refusal is that hole again.
@@ -1111,7 +1148,7 @@ jobs:
             echo "::error::a FreeBSD build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS, and Windows only" err.txt; then
             echo "::error::FreeBSD build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -1131,7 +1168,7 @@ jobs:
             echo "::error::an illumos build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS, and Windows only" err.txt; then
             echo "::error::illumos build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -1151,7 +1188,7 @@ jobs:
             echo "::error::a wasm32-unknown-unknown build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS, and Windows only" err.txt; then
             echo "::error::wasm32-unknown-unknown build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -1166,7 +1203,7 @@ jobs:
             echo "::error::a wasm32-wasip1 build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+          if ! grep -q "gusset supports Linux, macOS, and Windows only" err.txt; then
             echo "::error::wasm32-wasip1 build failed, but not with the declared platform error"
             cat err.txt
             exit 1
@@ -1179,24 +1216,15 @@ jobs:
           go-version: '1.27.5'
           cache: false
 
-      - name: Non-cgo and Windows Go builds must fail with a named error
+      - name: Non-cgo and unsupported-OS Go builds must fail with a named error
         run: |
           set -euo pipefail
           if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then
             echo "::error::a CGO_ENABLED=0 build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+          if ! grep -q "gusset requires cgo on a supported target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
             echo "::error::CGO_ENABLED=0 build failed, but not with the declared cgo error"
-            cat err.txt
-            exit 1
-          fi
-          if GOOS=windows go build ./... >err.txt 2>&1; then
-            echo "::error::a Windows Go build succeeded; docs/platforms.md says it cannot"
-            exit 1
-          fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
-            echo "::error::Windows Go build failed, but not with the declared cgo error"
             cat err.txt
             exit 1
           fi
@@ -1204,7 +1232,7 @@ jobs:
             echo "::error::a GOOS=wasip1 GOARCH=wasm Go build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+          if ! grep -q "gusset requires cgo on a supported target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
             echo "::error::GOOS=wasip1 GOARCH=wasm Go build failed, but not with the declared cgo error"
             cat err.txt
             exit 1
@@ -1213,12 +1241,12 @@ jobs:
             echo "::error::a GOOS=freebsd CGO_ENABLED=1 Go build succeeded; docs/platforms.md says it cannot"
             exit 1
           fi
-          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+          if ! grep -q "gusset requires cgo on a supported target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
             echo "::error::GOOS=freebsd CGO_ENABLED=1 Go build failed, but not with the declared cgo error"
             cat err.txt
             exit 1
           fi
-          echo "Go correctly refused non-cgo, Windows, WASI, and unsupported unix builds"
+          echo "Go correctly refused non-cgo, WASI, and unsupported unix builds"
 
       # R2: Cargo omits profile-level panic overrides from CARGO_CFG_PANIC in build.rs,
       # so crates/gusset/src/lib.rs enforces #[cfg(not(panic = "unwind"))] with compile_error!.

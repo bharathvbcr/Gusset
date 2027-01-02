@@ -177,7 +177,7 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	wfd := int(w.Fd())
 
 	t.Run("pool size over the ceiling", func(t *testing.T) {
-		_, err := ffi.HandleOpen(MaxPoolSize+1, wfd)
+		_, err := ffi.HandleOpen(MaxPoolSize+1, uintptr(wfd))
 		wantBadArg(t, "HandleOpen(MaxPoolSize+1)", err, "exceeds maximum")
 		// A refusal leaves the descriptor the caller's.
 		if _, err := syscall.Write(wfd, []byte{0}); err != nil {
@@ -186,14 +186,14 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 	})
 
 	t.Run("negative descriptor", func(t *testing.T) {
-		_, err := ffi.HandleOpen(1, -1)
+		_, err := ffi.HandleOpen(1, ^uintptr(0))
 		wantBadArg(t, "HandleOpen(1, -1)", err, "exceeds INT32_MAX")
 	})
 
 	// wake_handle is pointer-wide. Cutting it to 32 bits would turn this value
 	// into wfd, a valid pipe, and the open would succeed on the wrong handle.
 	t.Run("wake handle over INT32_MAX", func(t *testing.T) {
-		for _, wide := range []int{math.MaxInt32 + 1, 1<<32 | wfd} {
+		for _, wide := range []uintptr{math.MaxInt32 + 1, 1<<32 | uintptr(wfd)} {
 			_, err := ffi.HandleOpen(1, wide)
 			wantBadArg(t, fmt.Sprintf("HandleOpen(1, %#x)", wide), err, "exceeds INT32_MAX")
 		}
@@ -205,12 +205,12 @@ func TestFFI_ArgumentRefusalsAreBadArg(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer null.Close()
-		_, err = ffi.HandleOpen(1, int(null.Fd()))
+		_, err = ffi.HandleOpen(1, null.Fd())
 		wantBadArg(t, "HandleOpen on /dev/null", err, "not the write end")
 	})
 
 	t.Run("read end of a pipe", func(t *testing.T) {
-		_, err := ffi.HandleOpen(1, int(r.Fd()))
+		_, err := ffi.HandleOpen(1, r.Fd())
 		wantBadArg(t, "HandleOpen on a read end", err, "not the write end")
 	})
 

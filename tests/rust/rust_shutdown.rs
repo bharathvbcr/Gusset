@@ -104,16 +104,9 @@ fn take_failure_with_kind(handle: &Arc<Handle>, ticket: u64) -> (i32, u32, Strin
 }
 
 /// Drains the completion pipe so workers never block writing tickets.
-fn spawn_drainer(fd: i32) -> std::thread::JoinHandle<()> {
+fn spawn_drainer(fd: common::PipeHandle) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 8];
-        loop {
-            // SAFETY: `fd` is the test-owned pipe read end and `buf` is writable for `buf.len()` bytes.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n <= 0 {
-                return;
-            }
-        }
+        while common::read_exact_within(fd, 8, std::time::Duration::from_secs(30)).is_some() {}
     })
 }
 
@@ -186,9 +179,7 @@ fn shutdown_drains_in_flight_work_and_then_refuses_submissions() {
     assert!(handle.close().is_ok());
     let _ = drainer.join();
     // SAFETY: `r` is the test-owned pipe read end closed once here after the drainer thread exits.
-    unsafe {
-        libc::close(r);
-    }
+    common::close_pipe_end(r);
 }
 
 /// A drain budget that expires with work still running is reported, not rounded
@@ -281,7 +272,7 @@ fn shutdown_reports_non_cooperative_work_that_outlives_its_budget() {
 
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the read end this test opened.
-    unsafe { libc::close(r) };
+    common::close_pipe_end(r);
 }
 
 /// The two cancel messages Go maps to `ErrShutdown` and `context.Canceled`,
@@ -390,5 +381,5 @@ fn cancel_messages_are_cancelled_explicit_and_cancelled_shutdown() {
     pool::rearm();
     assert!(handle.close().is_ok());
     // SAFETY: `r` is the read end this test opened.
-    unsafe { libc::close(r) };
+    common::close_pipe_end(r);
 }
